@@ -27,10 +27,14 @@ import os
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 import torch
 
-from rangefit import engine, hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation, scienceqa
+import main
+import report_compression
+from rangefit import (compression, engine, hadamard, llava_model, prompting, qlinear, quantize_model, quantizer,
+                      rotation, scienceqa)
 
 
 class TestHadamard(unittest.TestCase):
@@ -941,6 +945,116 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(tuple(embeds[1].shape), (2, 80))
         expected = model.encode_images(image[None])[0]
         self.assertTrue(torch.equal(embeds[0][2:18], expected))
+
+
+class TestCompression(unittest.TestCase):
+    """Tests of rangefit.compression and report_compression."""
+
+    def setUp(self):
+        """Creates a tiny model with wrapped (not yet quantized) linear layers."""
+        self.model = tiny_llava()
+        quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
+
+    def test_weight_memory_counts(self):
+        """Parameter and byte counts follow 4 bits + one fp32 scale per row for INT4 layers, 16 bits else."""
+        memory = compression.weight_memory(self.model, w_bits=4)
+        total = sum(p.numel() for p in self.model.parameters())
+        self.assertEqual(memory["params"], total)
+        linears = quantize_model.quant_linears(self.model)
+        quantized = sum(m.in_features * m.out_features for _, m in linears)
+        rows = sum(m.out_features for _, m in linears)
+        self.assertEqual(memory["quantized_params"], quantized)
+        expected = quantized / 2 + rows * 4 + (total - quantized) * 2
+        self.assertAlmostEqual(memory["bytes"], expected)
+        self.assertAlmostEqual(memory["fp16_bytes"], total * 2)
+
+    def test_weight_memory_inferred_bits(self):
+        """Without explicit bits, layers count as INT4 only after their weights are quantized."""
+        before = compression.weight_memory(self.model)
+        self.assertEqual(before["quantized_params"], 0)
+        quantize_model.quantize_weights(self.model, quantize_model.PRESETS["rangefit"], device="cpu")
+        after = compression.weight_memory(self.model)
+        self.assertGreater(after["quantized_params"], 0)
+        self.assertLess(after["bytes"], before["bytes"])
+
+    def test_decode_step_bops(self):
+        """INT4 x INT4 layers cost 16 bit operations per MAC instead of 256."""
+        bops = compression.decode_step_bops(self.model, context_len=10, w_bits=4)
+        linear_macs = sum(m.in_features * m.out_features for name, m in quantize_model.quant_linears(self.model)
+                          if name != "mm_projector")
+        fixed = (2 * 2 * 10 * 80 + 80 * 96) * 256
+        self.assertAlmostEqual(bops["fp16_bops"], linear_macs * 256 + fixed)
+        self.assertAlmostEqual(bops["bops"], linear_macs * 16 + fixed)
+        self.assertAlmostEqual(bops["ratio"], bops["fp16_bops"] / bops["bops"])
+
+    def test_report_on_meta_model(self):
+        """The report script builds the model on the meta device and reports more than 2x compression."""
+        model = report_compression.build_meta_model(_Assets.path("llava"))
+        self.assertEqual(next(model.parameters()).device.type, "meta")
+        quantize_model.wrap_linears(model, quantize_model.PRESETS["rangefit"], rotated=True)
+        report = report_compression.compression_report(model, 4, context_len=16)
+        self.assertGreater(report["quantized_layers_ratio"], 3.0)
+        self.assertGreater(report["memory_ratio"], 1.0)
+        self.assertGreater(report["bops_ratio"], 2.0)
+
+
+class TestMain(unittest.TestCase):
+    """Tests of the command-line interface in main.py."""
+
+    def test_parser_defaults(self):
+        """The default method is RangeFit-Q on the ScienceQA test split."""
+        args = main.build_parser().parse_args([])
+        self.assertEqual((args.method, args.split, args.num_chunks), ("rangefit", "test", 1))
+
+    def test_resolve_config_presets(self):
+        """fp16 has no config; quarot and rangefit map to their presets."""
+        parser = main.build_parser()
+        self.assertIsNone(main.resolve_config(parser.parse_args(["--method", "fp16"])))
+        quarot = main.resolve_config(parser.parse_args(["--method", "quarot"]))
+        self.assertEqual((quarot.act_clip, quarot.act_rms), (0.9, False))
+        self.assertEqual(main.resolve_config(parser.parse_args([])), quantize_model.PRESETS["rangefit"])
+
+    def test_resolve_config_overrides(self):
+        """Explicit options override the preset."""
+        args = main.build_parser().parse_args(["--act-clip", "2.3", "--act-midrise", "0", "--no-rotate",
+                                               "--rot-seed", "5", "--a-bits", "8"])
+        config = main.resolve_config(args)
+        self.assertEqual((config.act_clip, config.act_midrise, config.rotate, config.rot_seed, config.a_bits),
+                         (2.3, False, False, 5, 8))
+        self.assertTrue(config.act_rms)
+
+    def test_read_records(self):
+        """read_records returns [] for a missing file and the parsed lines otherwise."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "out.jsonl")
+            self.assertEqual(main.read_records(path), [])
+            with open(path, "w", encoding="utf-8") as file:
+                file.write('{"question_id": "1", "text": "a"}\n\n{"question_id": "2", "text": "b"}\n')
+            self.assertEqual([r["question_id"] for r in main.read_records(path)], ["1", "2"])
+
+    def test_end_to_end_cpu(self):
+        """Quantize the tiny checkpoint, answer the tiny ScienceQA test split and resume without rework."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.jsonl")
+            state = os.path.join(tmp, "w4.pt")
+            argv = ["main.py", "--model-path", _Assets.path("llava"), "--data-dir", _Assets.path("scienceqa"),
+                    "--out", out, "--device", "cpu", "--no-graph", "--slots", "2", "--max-new-tokens", "4",
+                    "--max-len", "256", "--save-quantized", state]
+            with unittest.mock.patch("sys.argv", argv):
+                main.main()
+            records = main.read_records(out)
+            self.assertEqual(sorted(r["question_id"] for r in records), ["1", "2", "3"])
+            self.assertTrue(all(r["method"] == "rangefit" for r in records))
+            self.assertTrue(os.path.exists(state))
+            argv[-2:] = ["--load-quantized", state]
+            with unittest.mock.patch("sys.argv", argv):
+                main.main()
+            self.assertEqual(len(main.read_records(out)), 3)
+
+    def test_out_required(self):
+        """Evaluation without --out is rejected."""
+        with unittest.mock.patch("sys.argv", ["main.py", "--method", "fp16"]), self.assertRaises(SystemExit):
+            main.main()
 
 
 if __name__ == "__main__":
