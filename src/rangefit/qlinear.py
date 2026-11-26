@@ -166,3 +166,79 @@ class QuantLinear(nn.Module):
         """Returns the module description used by print(module)."""
         has_pre = self.pre is not None
         return f"in_features={self.in_features}, out_features={self.out_features}, pre={has_pre}"
+
+
+class QuantEmbedding(nn.Module):
+    """Token embedding table stored with INT4 weights (one scale per token row).
+
+    Only the rows of the requested tokens are dequantized at every call.
+    """
+
+    def __init__(self, embedding):
+        """Wraps an nn.Embedding.
+
+        :param embedding: nn.Embedding whose table is taken over
+        """
+        super().__init__()
+        self.num_embeddings = embedding.num_embeddings
+        self.embedding_dim = embedding.embedding_dim
+        self.weight = nn.Parameter(embedding.weight.data, requires_grad=False)
+        self.weight_codes = None
+        self.register_buffer("packed_weight", None, persistent=False)
+        self.register_buffer("weight_scale", None, persistent=False)
+
+    @torch.no_grad()
+    def quantize_weight(self, bits=4, device="cuda", mse=True):
+        """Quantizes every embedding row with RTN (same quantizer as the linear weights).
+
+        :param bits: number of bits (only 4 is packed)
+        :param device: device used for the computation
+        :param mse: use the MSE clipping search
+        """
+        dequant, info = quantize_weight_rtn(self.weight.data.to(device), bits=bits, mse=mse)
+        self.weight.data = dequant.to(self.weight.device)
+        if bits == 4:
+            self.weight_codes = {
+                "packed": pack_int4(info["codes"]).cpu(),
+                "scale": info["scale"].float().cpu(),
+            }
+
+    def load_weight_codes(self, codes):
+        """Sets the table from packed 4-bit codes.
+
+        :param codes: dict with "packed" (uint8) and "scale" (float32, (rows, 1))
+        """
+        self.weight.data = unpack_int4(codes["packed"], codes["scale"], self.weight.dtype).to(
+            self.weight.device
+        )
+        self.weight_codes = codes
+
+    def to_packed(self, device="cuda"):
+        """Stores the table as packed 4-bit codes on `device` and frees the fp16 table.
+
+        :param device: device of the packed codes
+        """
+        if self.weight_codes is None:
+            raise RuntimeError("quantize_weight or load_weight_codes must be called first")
+        packed = self.weight_codes["packed"].to(device).contiguous()
+        self.register_buffer("packed_weight", packed, persistent=False)
+        scale = self.weight_codes["scale"].to(device).float().reshape(-1).contiguous()
+        self.register_buffer("weight_scale", scale, persistent=False)
+        self.weight = None
+        self.weight_codes = None
+
+    def forward(self, ids):
+        """Looks up (and dequantizes) the embeddings of `ids`.
+
+        :param ids: LongTensor of token ids
+        :return: tensor (*ids.shape, embedding_dim) in fp16
+        """
+        if self.weight is not None:
+            return F.embedding(ids, self.weight)
+        flat = ids.reshape(-1)
+        rows = unpack_int4(self.packed_weight[flat], self.weight_scale[flat], torch.float16)
+        return rows.reshape(*ids.shape, self.embedding_dim)
+
+    def extra_repr(self):
+        """Returns the module description used by print(module)."""
+        return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}"
