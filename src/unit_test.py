@@ -25,11 +25,12 @@ Run from the src directory:
 import math
 import os
 import tempfile
+import types
 import unittest
 
 import torch
 
-from rangefit import hadamard, llava_model, qlinear, quantize_model, quantizer, rotation
+from rangefit import hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation
 
 
 class TestHadamard(unittest.TestCase):
@@ -433,6 +434,90 @@ def tiny_llava(seed=0, **overrides):
     return model.half().eval()
 
 
+_CORPUS = ("Which figure of speech is used in this text? Context: N/A Options: (A) chiasmus (B) apostrophe\n"
+           "Which tense does the sentence use? Mona will place the pan on the stove.\n"
+           "LECTURE: Figures of speech are words or phrases that use language in a nonliteral way.\n"
+           "SOLUTION: The text uses apostrophe, a direct address to an absent person. ANSWER: B.\n"
+           "A chat between a curious human and an artificial intelligence assistant. USER: ASSISTANT:\n")
+
+
+class _Assets:
+    """Lazily created test assets: tiny CLIP model, tiny tokenizer, tiny LLaVA checkpoint, tiny ScienceQA."""
+
+    _dir = None
+
+    @classmethod
+    def root(cls):
+        """Creates (once) and returns the asset directory."""
+        if cls._dir is None:
+            cls._dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+            cls._build(cls._dir.name)
+        return cls._dir.name
+
+    @staticmethod
+    def _build(root):
+        """Writes all assets below `root`."""
+        # pylint: disable=import-outside-toplevel
+        import json
+        import sentencepiece as spm
+        from PIL import Image
+        from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModel, LlamaTokenizer
+        clip_dir = os.path.join(root, "clip")
+        vision = CLIPVisionModel(CLIPVisionConfig(hidden_size=24, intermediate_size=48, num_hidden_layers=2,
+                                                  num_attention_heads=2, image_size=32, patch_size=8))
+        vision.save_pretrained(clip_dir)
+        CLIPImageProcessor(size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}).save_pretrained(clip_dir)
+        corpus = os.path.join(root, "corpus.txt")
+        with open(corpus, "w", encoding="utf-8") as file:
+            file.write(_CORPUS * 4)
+        spm.SentencePieceTrainer.train(input=corpus, model_prefix=os.path.join(root, "sp"), vocab_size=96,
+                                       model_type="bpe", unk_id=0, bos_id=1, eos_id=2, pad_id=-1,
+                                       hard_vocab_limit=False, minloglevel=2)
+        model_dir = os.path.join(root, "llava")
+        LlamaTokenizer(vocab_file=os.path.join(root, "sp.model")).save_pretrained(model_dir)
+        model = tiny_llava(mm_vision_tower=clip_dir)
+        model.save_pretrained(model_dir)
+        data_dir = os.path.join(root, "scienceqa")
+        problems = {
+            "1": {"question": "Which tense does the sentence use?", "hint": "Mona will place the pan.",
+                  "choices": ["past tense", "future tense", "present tense"], "answer": 1, "image": None,
+                  "subject": "language science", "grade": "grade4", "lecture": "", "solution": ""},
+            "2": {"question": "Which figure of speech is used?", "hint": "", "choices": ["chiasmus", "apostrophe"],
+                  "answer": 1, "image": "image.png", "subject": "natural science", "grade": "grade8",
+                  "lecture": "", "solution": ""},
+            "3": {"question": "Which word is a noun?", "hint": "", "choices": ["run", "pan"], "answer": 1,
+                  "image": None, "subject": "social science", "grade": "grade11", "lecture": "", "solution": ""},
+        }
+        os.makedirs(os.path.join(data_dir, "images", "test", "2"))
+        Image.new("RGB", (40, 36), (200, 30, 90)).save(os.path.join(data_dir, "images", "test", "2", "image.png"))
+        with open(os.path.join(data_dir, "problems.json"), "w", encoding="utf-8") as file:
+            json.dump(problems, file)
+        with open(os.path.join(data_dir, "pid_splits.json"), "w", encoding="utf-8") as file:
+            json.dump({"train": [], "val": ["3"], "test": ["1", "2", "3"]}, file)
+
+    @classmethod
+    def path(cls, name):
+        """Returns the path of one asset ("clip", "llava", "scienceqa")."""
+        return os.path.join(cls.root(), name)
+
+
+class _FakeTokenizer:
+    """Minimal tokenizer: one id per character, BOS = 1, EOS = 2 (test helper)."""
+
+    bos_token_id = 1
+    eos_token_id = 2
+
+    def __call__(self, text):
+        """Tokenizes `text` into BOS + character codes (mod 90, shifted by 3)."""
+        return types.SimpleNamespace(input_ids=[1] + [3 + ord(c) % 90 for c in text])
+
+    @staticmethod
+    def decode(ids, skip_special_tokens=True):
+        """Decodes ids into a space-separated string (special tokens dropped)."""
+        del skip_special_tokens
+        return " ".join(str(i) for i in ids if i > 2)
+
+
 def reference_logits(model, input_ids):
     """Computes the logits with the Hugging Face LlamaModel forward (no engine, no KV cache)."""
     with torch.no_grad():
@@ -614,6 +699,91 @@ class TestQuantizeModel(unittest.TestCase):
         expected = reference_logits(self.model, self.ids)
         self.assertEqual(quantize_model.pack_weights(self.model, "cpu"), 15)
         self.assertTrue(torch.equal(reference_logits(self.model, self.ids), expected))
+
+
+class TestLlavaModel(unittest.TestCase):
+    """Tests of rangefit.llava_model."""
+
+    def test_config_type(self):
+        """LlavaConfig keeps the LLaVA fields on top of the LLaMA configuration."""
+        config = tiny_config()
+        self.assertEqual(config.model_type, "llava")
+        self.assertEqual(config.mm_hidden_size, 24)
+
+    def test_model_structure(self):
+        """The model exposes the decoder, the projector and the embedding getters."""
+        model = tiny_llava()
+        self.assertIsInstance(model.get_model().mm_projector, torch.nn.Linear)
+        self.assertIs(model.get_input_embeddings(), model.get_model().embed_tokens)
+        self.assertIs(model.get_output_embeddings(), model.lm_head)
+        self.assertIsNone(model.get_model().vision_tower)
+
+    def test_vision_encoder(self):
+        """The CLIP encoder returns the patch features of the second-to-last layer."""
+        encoder = llava_model.CLIPVisionEncoder(_Assets.path("clip"))
+        images = torch.randn(2, 3, 32, 32)
+        features = encoder(images)
+        self.assertEqual(tuple(features.shape), (2, 16, 24))
+        hidden = encoder.vision_tower(images, output_hidden_states=True).hidden_states[-2]
+        self.assertTrue(torch.allclose(features, hidden[:, 1:]))
+
+    def test_vision_encoder_cls_patch(self):
+        """select_feature='cls_patch' keeps the CLS token; unknown values are rejected."""
+        encoder = llava_model.CLIPVisionEncoder(_Assets.path("clip"), select_feature="cls_patch")
+        self.assertEqual(tuple(encoder(torch.randn(1, 3, 32, 32)).shape), (1, 17, 24))
+        with self.assertRaises(ValueError):
+            llava_model.CLIPVisionEncoder(_Assets.path("clip"), select_feature="all")
+
+    def test_load_llava(self):
+        """load_llava restores the saved weights and attaches the vision tower and the image processor."""
+        tokenizer, model, processor = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu",
+                                                             verbose=False)
+        reference = tiny_llava(mm_vision_tower=_Assets.path("clip"))
+        self.assertTrue(torch.equal(model.lm_head.weight, reference.lm_head.weight))
+        self.assertTrue(torch.equal(model.get_model().mm_projector.weight, reference.get_model().mm_projector.weight))
+        self.assertEqual(tokenizer.eos_token_id, 2)
+        self.assertEqual(processor.crop_size["height"], 32)
+        embeds = model.encode_images(torch.randn(1, 3, 32, 32).half())
+        self.assertEqual(tuple(embeds.shape), (1, 16, 80))
+        self.assertEqual(embeds.dtype, torch.float16)
+
+
+class TestPrompting(unittest.TestCase):
+    """Tests of rangefit.prompting."""
+
+    def test_chat_prompt_text(self):
+        """The llava_v1 prompt has the system message, USER and ASSISTANT roles."""
+        prompt = prompting.build_chat_prompt("What is 2+2?", has_image=False)
+        self.assertEqual(prompt, prompting.SYSTEM_PROMPT + " USER: What is 2+2? ASSISTANT:")
+
+    def test_chat_prompt_image_first(self):
+        """For image questions the placeholder is moved in front of the question."""
+        prompt = prompting.build_chat_prompt("Which animal?\n<image>", has_image=True)
+        self.assertTrue(prompt.endswith("USER: <image>\nWhich animal? ASSISTANT:"))
+        self.assertEqual(prompt.count("<image>"), 1)
+
+    def test_tokenize_without_image(self):
+        """Without a placeholder the ids equal the plain tokenization."""
+        tok = _FakeTokenizer()
+        ids = prompting.tokenize_with_image("abc", tok)
+        self.assertEqual(ids.tolist(), tok("abc").input_ids)
+
+    def test_tokenize_with_image(self):
+        """The placeholder becomes one IMAGE_TOKEN_INDEX entry and BOS appears only once."""
+        tok = _FakeTokenizer()
+        ids = prompting.tokenize_with_image("ab<image>\ncd", tok).tolist()
+        self.assertEqual(ids[0], 1)
+        self.assertEqual(ids.count(prompting.IMAGE_TOKEN_INDEX), 1)
+        self.assertEqual(ids.count(1), 1)
+        self.assertEqual(ids, [1] + tok("ab").input_ids[1:] + [-200] + tok("\ncd").input_ids[1:])
+
+    def test_tokenize_real_tokenizer(self):
+        """With a LLaMA (sentencepiece) tokenizer the prompt is split around the image token."""
+        tokenizer, _, _ = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
+        prompt = prompting.build_chat_prompt("Which figure of speech is used?", has_image=True)
+        ids = prompting.tokenize_with_image(prompt, tokenizer)
+        self.assertEqual(ids[0].item(), tokenizer.bos_token_id)
+        self.assertEqual(int((ids == prompting.IMAGE_TOKEN_INDEX).sum()), 1)
 
 
 if __name__ == "__main__":
