@@ -518,7 +518,6 @@ class _Assets:
     def _build(root):
         """Writes all assets below `root`."""
         # pylint: disable=import-outside-toplevel
-        import json
         import sentencepiece as spm
         from PIL import Image
         from transformers import (
