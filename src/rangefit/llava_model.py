@@ -82,7 +82,7 @@ class CLIPVisionEncoder(nn.Module):
         return features.to(images.dtype)
 
 
-class LlavaLlamaModel(LlamaModel):
+class LlavaLlamaModel(LlamaModel):  # pylint: disable=too-many-ancestors
     """LLaMA decoder with the multimodal projector of LLaVA (the vision tower is attached after
     loading)."""
 
