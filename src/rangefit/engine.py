@@ -123,3 +123,38 @@ class LlavaEngine:
         out = out.transpose(1, 2).reshape(batch, steps, self.hidden)
         hidden = hidden + attn.o_proj(out)
         return hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+
+    def _get_mask(self, kv_len):
+        """Returns the static attention-mask buffer (num_slots, 1, 1, kv_len) of a KV-length bucket."""
+        if kv_len not in self.masks:
+            self.masks[kv_len] = torch.zeros(self.num_slots, 1, 1, kv_len, dtype=torch.bool, device=self.device)
+        return self.masks[kv_len]
+
+    def _decode_body(self, kv_len):
+        """One decode step for all slots: reads static["token"/"pos"], writes the argmax into static["out"]."""
+        mask = self.masks[kv_len]
+        hidden = self.decoder.embed_tokens(self.static["token"])[:, None]
+        pos = self.static["pos"][:, None]
+        for layer_index, layer in enumerate(self.decoder.layers):
+            hidden = self._layer(layer_index, layer, hidden, pos, mask=mask, kv_len=kv_len)
+        logits = self.model.lm_head(self.decoder.norm(hidden)[:, 0])
+        self.static["out"].copy_(logits.argmax(-1))
+
+    def _decode(self, kv_len):
+        """Runs one decode step, replaying (and capturing on first use) the CUDA graph of the bucket."""
+        self._get_mask(kv_len)
+        if not self.use_graph:
+            self._decode_body(kv_len)
+            return
+        if kv_len not in self.graphs:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._decode_body(kv_len)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._decode_body(kv_len)
+            self.graphs[kv_len] = graph
+        self.graphs[kv_len].replay()
