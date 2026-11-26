@@ -30,6 +30,7 @@ import time
 
 import torch
 
+from rangefit import scienceqa
 from rangefit.engine import LlavaEngine
 from rangefit.llava_model import load_llava
 
@@ -173,3 +174,36 @@ def generate(args, model, tokenizer, samples, method):
                     time.sleep(120)
                 slots = max(2, slots // 2)
                 print(f"[run] out of memory -> retrying {len(remaining)} questions with {slots} slots", flush=True)
+
+
+def main():
+    """Entry point: quantize, generate the ScienceQA responses and print the accuracy."""
+    args = build_parser().parse_args()
+    config = resolve_config(args)
+    if not args.quantize_only and not args.out:
+        raise SystemExit("--out is required unless --quantize-only is given")
+    tokenizer, model, image_processor = prepare_model(args, config)
+    if args.quantize_only:
+        return
+    problems = scienceqa.load_problems(args.data_dir)
+    ids = scienceqa.split_into_chunks(scienceqa.load_split_ids(args.data_dir, args.split),
+                                      args.num_chunks, args.chunk_idx)
+    if args.limit:
+        ids = ids[:args.limit]
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    done = {str(r["question_id"]) for r in read_records(args.out)}
+    todo = [pid for pid in ids if pid not in done]
+    print(f"[run] {len(ids)} questions in chunk, {len(ids) - len(todo)} already done", flush=True)
+    samples = scienceqa.build_samples(problems, todo, tokenizer, image_processor,
+                                      args.image_dir or os.path.join(args.data_dir, "images"), args.split)
+    start = time.time()
+    generate(args, model, tokenizer, samples, args.method)
+    print(f"[run] generation done in {time.time() - start:.0f}s, "
+          f"peak GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB", flush=True)
+    wanted = set(ids)
+    records = [r for r in read_records(args.out) if str(r["question_id"]) in wanted]
+    print("[score]", args.out, scienceqa.format_scores(scienceqa.score_predictions(records, problems)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
