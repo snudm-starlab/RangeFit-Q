@@ -47,6 +47,8 @@ from rangefit import (
     scienceqa,
 )
 
+HAS_GPU_KERNELS = torch.cuda.is_available() and quantizer.triton_kernels is not None
+
 
 class TestHadamard(unittest.TestCase):
     """Tests of rangefit.hadamard."""
@@ -321,13 +323,9 @@ class TestActivationQuantizer(unittest.TestCase):
         self.assertTrue(torch.equal(module(self.x), expected))
         self.assertIn("rms=True", module.extra_repr())
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    @unittest.skipUnless(HAS_GPU_KERNELS, "needs a CUDA GPU and Triton")
     def test_triton_matches_torch(self):
         """The Triton kernel matches the PyTorch reference for every range/grid combination."""
-        from rangefit.triton_kernels import (
-            fake_quantize_activation_triton,
-        )  # pylint: disable=import-outside-toplevel
-
         x = (torch.randn(37, 5120) * 3).half().cuda()
         for clip, use_rms, midrise in (
             (0.9, False, False),
@@ -336,23 +334,21 @@ class TestActivationQuantizer(unittest.TestCase):
             (1.0, False, True),
         ):
             ref = quantizer.fake_quantize_activation(x, 4, clip, use_rms, midrise).float()
-            out = fake_quantize_activation_triton(x, 4, clip, use_rms, midrise).float()
+            kernels = quantizer.triton_kernels
+            out = kernels.fake_quantize_activation_triton(x, 4, clip, use_rms, midrise).float()
             scale = x.float().abs().amax(dim=1, keepdim=True) / 7
             mismatch = ((out - ref).abs() > 1e-3 * scale + 1e-3).float().mean().item()
             self.assertLess(mismatch, 1e-3)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    @unittest.skipUnless(HAS_GPU_KERNELS, "needs a CUDA GPU and Triton")
     def test_triton_dequant_matches_torch(self):
         """The Triton INT4 dequantization kernel matches unpack_int4 exactly."""
-        from rangefit.triton_kernels import (
-            dequantize_int4_triton,
-        )  # pylint: disable=import-outside-toplevel
-
         weight = torch.randn(48, 2048).half()
         dequant, info = quantizer.quantize_weight_rtn(weight, 4)
         packed = quantizer.pack_int4(info["codes"]).cuda()
         out = torch.empty(48, 2048, dtype=torch.float16, device="cuda")
-        dequantize_int4_triton(packed, info["scale"].float().reshape(-1).cuda(), out)
+        scale = info["scale"].float().reshape(-1).cuda()
+        quantizer.triton_kernels.dequantize_int4_triton(packed, scale, out)
         self.assertTrue(torch.equal(out.cpu(), dequant))
 
 
@@ -441,7 +437,7 @@ class TestQuantLinear(unittest.TestCase):
         """The module description shows the feature sizes."""
         self.assertIn("in_features=64", qlinear.QuantLinear(self.linear).extra_repr())
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    @unittest.skipUnless(HAS_GPU_KERNELS, "needs a CUDA GPU and Triton")
     def test_packed_on_gpu(self):
         """Packed weights on the GPU (Triton dequantization) give the same output as fp16
         weights."""
