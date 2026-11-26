@@ -22,9 +22,12 @@ rangefit/quantizer.py
     - 4-bit packing of the integer weight codes
 """
 
-import functools
-
 import torch
+
+try:
+    from rangefit import triton_kernels
+except ImportError:  # Triton is optional: CPU-only installations use the PyTorch implementation
+    triton_kernels = None
 
 
 def weight_qparams(weight, bits, clip=1.0):
@@ -181,16 +184,6 @@ def fake_quantize_activation(x, bits=4, clip=1.0, use_rms=False, midrise=False):
     return out.to(x.dtype)
 
 
-@functools.lru_cache(maxsize=None)
-def _triton_available():
-    """Returns True if the Triton kernels can be imported."""
-    try:
-        import rangefit.triton_kernels  # pylint: disable=import-outside-toplevel,unused-import
-    except ImportError:
-        return False
-    return True
-
-
 class ActQuantizer(torch.nn.Module):
     """Per-token dynamic activation quantizer.
 
@@ -225,12 +218,8 @@ class ActQuantizer(torch.nn.Module):
         """
         if not self.enabled:
             return x
-        if x.is_cuda and ActQuantizer.use_triton and _triton_available():
-            from rangefit.triton_kernels import (
-                fake_quantize_activation_triton,
-            )  # pylint: disable=import-outside-toplevel
-
-            return fake_quantize_activation_triton(
+        if x.is_cuda and ActQuantizer.use_triton and triton_kernels is not None:
+            return triton_kernels.fake_quantize_activation_triton(
                 x, self.bits, self.clip, self.use_rms, self.midrise
             )
         return fake_quantize_activation(x, self.bits, self.clip, self.use_rms, self.midrise)

@@ -26,6 +26,11 @@ from torch import nn
 
 from rangefit.quantizer import ActQuantizer, pack_int4, quantize_weight_rtn, unpack_int4
 
+try:
+    from rangefit import triton_kernels
+except ImportError:  # Triton is optional: CPU-only installations use the PyTorch implementation
+    triton_kernels = None
+
 # fp16 dequantization buffers shared by all packed layers of the same shape and device
 _SHARED_BUFFERS = {}
 
@@ -151,12 +156,8 @@ class QuantLinear(nn.Module):
         """Returns the (dequantized) weight matrix used by the GEMM."""
         if self.weight is not None:
             return self.weight
-        if self.packed_weight.is_cuda:
-            from rangefit.triton_kernels import (
-                dequantize_int4_triton,
-            )  # pylint: disable=import-outside-toplevel
-
-            return dequantize_int4_triton(
+        if self.packed_weight.is_cuda and triton_kernels is not None:
+            return triton_kernels.dequantize_int4_triton(
                 self.packed_weight, self.weight_scale, self._dequant_buffer()
             )
         return unpack_int4(self.packed_weight, self.weight_scale, torch.float16)
