@@ -24,6 +24,10 @@ Expected layout of the official ScienceQA release:
 import json
 import os
 
+from PIL import Image
+
+from rangefit.prompting import IMAGE_TOKEN, build_chat_prompt, tokenize_with_image
+
 OPTIONS = ("A", "B", "C", "D", "E")
 
 
@@ -79,3 +83,30 @@ def split_into_chunks(items, num_chunks, chunk_index):
         raise ValueError(f"chunk index {chunk_index} out of range for {num_chunks} chunks")
     size = (len(items) + num_chunks - 1) // num_chunks
     return items[chunk_index * size:(chunk_index + 1) * size]
+
+
+def build_samples(problems, ids, tokenizer, image_processor, image_dir, split):
+    """Builds model inputs for a list of problems.
+
+    :param problems: dict from `load_problems`
+    :param ids: problem ids to build
+    :param tokenizer: LLaMA tokenizer
+    :param image_processor: CLIP image processor (None for text-only evaluation)
+    :param image_dir: directory containing <split>/<problem id>/<image file>
+    :param split: split name (sub-directory of `image_dir`)
+    :return: list of dicts {id, input_ids, image, prompt}
+    """
+    samples = []
+    for pid in ids:
+        problem = problems[pid]
+        question = format_question(problem)
+        has_image = problem["image"] is not None
+        prompt = build_chat_prompt(question, has_image)
+        image = None
+        if has_image and image_processor is not None:
+            with Image.open(os.path.join(image_dir, split, pid, problem["image"])) as raw:
+                image = image_processor.preprocess(raw, return_tensors="pt")["pixel_values"][0].half()
+        shown = question.replace(IMAGE_TOKEN, "").strip()
+        samples.append({"id": pid, "input_ids": tokenize_with_image(prompt, tokenizer), "image": image,
+                        "prompt": IMAGE_TOKEN + "\n" + shown if has_image else shown})
+    return samples
