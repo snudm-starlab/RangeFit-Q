@@ -158,3 +158,50 @@ class LlavaEngine:
                 self._decode_body(kv_len)
             self.graphs[kv_len] = graph
         self.graphs[kv_len].replay()
+
+    def embed(self, samples):
+        """Builds the input embeddings of prompts, inserting the projected image features at the image token.
+
+        :param samples: list of dicts with "input_ids" (1-D LongTensor) and "image" (tensor or None)
+        :return: list of tensors (length_i, hidden)
+        """
+        images = [s["image"] for s in samples if s["image"] is not None]
+        features = None
+        if images:
+            features = self.model.encode_images(torch.stack(images).to(device=self.device, dtype=torch.float16))
+        embeds = []
+        image_count = 0
+        for sample in samples:
+            ids = sample["input_ids"].to(self.device)
+            image_pos = (ids == IMAGE_TOKEN_INDEX).nonzero()
+            if len(image_pos) > 0 and sample["image"] is not None:
+                pos = image_pos[0].item()
+                embeds.append(torch.cat([self.decoder.embed_tokens(ids[:pos]),
+                                         features[image_count].to(torch.float16),
+                                         self.decoder.embed_tokens(ids[pos + 1:])], dim=0))
+                image_count += 1
+            else:
+                embeds.append(self.decoder.embed_tokens(ids[ids != IMAGE_TOKEN_INDEX]))
+        return embeds
+
+    @torch.no_grad()
+    def prefill(self, samples, slots):
+        """Runs the prompts of `samples` (right-padded into one batch) and fills the KV cache rows `slots`.
+
+        :param samples: list of samples
+        :param slots: list of KV-cache slot indices, one per sample
+        :return: tuple (prompt lengths, first generated token ids)
+        """
+        embeds = self.embed(samples)
+        lengths = [e.shape[0] for e in embeds]
+        steps = max(lengths)
+        hidden = torch.zeros(len(embeds), steps, self.hidden, dtype=torch.float16, device=self.device)
+        for index, emb in enumerate(embeds):
+            hidden[index, :emb.shape[0]] = emb
+        pos = torch.arange(steps, device=self.device)[None].expand(len(embeds), steps)
+        slot_tensor = torch.tensor(slots, device=self.device)
+        for layer_index, layer in enumerate(self.decoder.layers):
+            hidden = self._layer(layer_index, layer, hidden, pos, slots=slot_tensor)
+        last = torch.tensor([length - 1 for length in lengths], device=self.device)
+        hidden = self.decoder.norm(hidden[torch.arange(len(embeds), device=self.device), last])
+        return lengths, self.model.lm_head(hidden).argmax(-1).tolist()
