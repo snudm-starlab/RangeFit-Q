@@ -1231,6 +1231,19 @@ class TestCompression(unittest.TestCase):
         self.assertGreater(report["memory_ratio"], 1.0)
         self.assertGreater(report["bops_ratio"], 2.0)
 
+    def test_report_main(self):
+        """The report script prints the memory and BOPs lines; --all-weights compresses more."""
+        ratios = []
+        for extra in ([], ["--all-weights"]):
+            argv = ["report_compression.py", "--model-path", _Assets.path("llava"), *extra]
+            with unittest.mock.patch("sys.argv", argv), unittest.mock.patch("builtins.print") as out:
+                report_compression.main()
+            lines = [call.args[0] for call in out.call_args_list]
+            self.assertTrue(lines[2].startswith("weight memory  W4A4"))
+            self.assertTrue(lines[-1].startswith("BOPs per decoded token"))
+            ratios.append(float(lines[2].split("->")[1].split("x")[0]))
+        self.assertGreater(ratios[1], ratios[0])
+
 
 class TestMain(unittest.TestCase):
     """Tests of the command-line interface in main.py."""
