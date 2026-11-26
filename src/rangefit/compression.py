@@ -23,6 +23,8 @@ parameter (embeddings, lm_head, norms, biases, CLIP vision tower) takes 16 bits.
 Bit operations: a multiply-accumulate between a b_w-bit weight and a b_a-bit activation costs b_w * b_a
 bit operations (256 for fp16 x fp16, 16 for INT4 x INT4).
 """
+from torch import nn
+
 from rangefit.qlinear import QuantLinear
 
 FP_BITS = 16
@@ -77,3 +79,35 @@ def weight_memory(model, w_bits=None):
     return {"params": params, "quantized_params": quantized, "fp16_bytes": params * FP_BITS / 8,
             "bytes": quant_bytes + other_bytes, "quantized_layer_fp16_bytes": quant_fp16_bytes,
             "quantized_layer_bytes": quant_bytes}
+
+
+def decode_step_bops(model, context_len, w_bits=None):
+    """Counts the bit operations of the LLM for generating one token at a given context length.
+
+    Included: every linear layer of the decoder layers, the lm_head, and the two attention matmuls
+    (Q K^T and A V, fp16) of every layer.  The vision tower and the projector run once per image and are
+    not part of a decoding step.
+
+    :param model: LLaVA-LLaMA model (quantized layers are QuantLinear modules; may live on the meta device)
+    :param context_len: number of tokens in the KV cache
+    :param w_bits: weight bits assumed for every QuantLinear (None = inferred from the stored codes)
+    :return: dict with "fp16_bops", "bops" and "ratio" (= fp16_bops / bops)
+    """
+    decoder = model.get_model()
+    fp16 = quant = 0.0
+    for layer in decoder.layers:
+        for module in layer.modules():
+            if isinstance(module, QuantLinear):
+                layer_w_bits, a_bits = _quant_bits(module, w_bits)
+                macs = module.in_features * module.out_features
+                fp16 += macs * FP_BITS * FP_BITS
+                quant += macs * layer_w_bits * a_bits
+            elif isinstance(module, nn.Linear):
+                macs = module.in_features * module.out_features
+                fp16 += macs * FP_BITS * FP_BITS
+                quant += macs * FP_BITS * FP_BITS
+    attention = len(decoder.layers) * 2 * context_len * model.config.hidden_size * FP_BITS * FP_BITS
+    head = model.lm_head.in_features * model.lm_head.out_features * FP_BITS * FP_BITS
+    fp16 += attention + head
+    quant += attention + head
+    return {"fp16_bops": fp16, "bops": quant, "ratio": fp16 / quant}
