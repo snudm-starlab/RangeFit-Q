@@ -30,7 +30,7 @@ import unittest
 
 import torch
 
-from rangefit import hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation, scienceqa
+from rangefit import engine, hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation, scienceqa
 
 
 class TestHadamard(unittest.TestCase):
@@ -866,6 +866,81 @@ class TestScienceQA(unittest.TestCase):
         self.assertEqual(samples[1]["image"].dtype, torch.float16)
         self.assertEqual(int((samples[1]["input_ids"] == prompting.IMAGE_TOKEN_INDEX).sum()), 1)
         self.assertTrue(samples[1]["prompt"].startswith("<image>\nWhich figure"))
+
+
+def naive_greedy(model, ids, max_new_tokens, eos_token_id=2):
+    """Greedy decoding by recomputing the full sequence at every step (reference for the engine)."""
+    sequence = ids.clone()
+    generated = []
+    for _ in range(max_new_tokens):
+        token = int(reference_logits(model, sequence[None])[0, -1].argmax())
+        generated.append(token)
+        if token == eos_token_id:
+            break
+        sequence = torch.cat([sequence, torch.tensor([token])])
+    return generated
+
+
+class TestEngine(unittest.TestCase):
+    """Tests of rangefit.engine (run on the CPU without CUDA graphs)."""
+
+    def setUp(self):
+        """Creates a tiny model, a fake tokenizer and three prompts of different lengths."""
+        self.model = tiny_llava()
+        self.tokenizer = _FakeTokenizer()
+        torch.manual_seed(1)
+        self.samples = [{"id": str(i), "input_ids": torch.cat([torch.tensor([1]), torch.randint(3, 96, (n,))]),
+                         "image": None} for i, n in enumerate((5, 11, 8))]
+
+    def make_engine(self, **kwargs):
+        """Creates a CPU engine for the tiny model."""
+        options = {"num_slots": 2, "max_new_tokens": 6, "max_len": 64, "use_graph": False, "device": "cpu"}
+        options.update(kwargs)
+        return engine.LlavaEngine(self.model, self.tokenizer, **options)
+
+    def test_rotate_half(self):
+        """rotate_half maps (x1, x2) to (-x2, x1)."""
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(engine.rotate_half(x).tolist(), [-3.0, -4.0, 1.0, 2.0])
+
+    def test_matches_naive_greedy(self):
+        """Continuous batching with a KV cache gives the same greedy outputs as full recomputation."""
+        results = self.make_engine().run(self.samples, log_every=0)
+        for sample in self.samples:
+            expected = naive_greedy(self.model, sample["input_ids"], 6)
+            if expected[-1] == 2:
+                expected = expected[:-1]
+            self.assertEqual(results[sample["id"]], self.tokenizer.decode(expected))
+
+    def test_prefill_lengths_and_first_token(self):
+        """prefill returns the prompt lengths and the greedy first tokens."""
+        lengths, first = self.make_engine(num_slots=3).prefill(self.samples, [0, 1, 2])
+        self.assertEqual(lengths, [6, 12, 9])
+        for sample, token in zip(self.samples, first):
+            self.assertEqual(token, int(reference_logits(self.model, sample["input_ids"][None])[0, -1].argmax()))
+
+    def test_callback_called_for_every_sample(self):
+        """The callback receives every finished sample exactly once."""
+        seen = []
+        self.make_engine(num_slots=1).run(self.samples, callback=lambda i, t: seen.append(i), log_every=1)
+        self.assertEqual(sorted(seen), ["0", "1", "2"])
+
+    def test_budget_capped_by_max_len(self):
+        """Generation stops when the sequence reaches max_len."""
+        results = self.make_engine(max_new_tokens=50, max_len=16).run(self.samples[1:2], log_every=0)
+        self.assertLessEqual(len(results["1"].split()), 16 - 12 - 1)
+
+    def test_embed_inserts_image_features(self):
+        """The image token is replaced by the projected patch features of the image."""
+        _, model, _ = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
+        eng = engine.LlavaEngine(model, self.tokenizer, num_slots=1, max_len=64, use_graph=False, device="cpu")
+        ids = torch.tensor([1, 5, prompting.IMAGE_TOKEN_INDEX, 7, 8])
+        image = torch.randn(3, 32, 32).half()
+        embeds = eng.embed([{"input_ids": ids, "image": image}, {"input_ids": ids[:2], "image": None}])
+        self.assertEqual(tuple(embeds[0].shape), (4 + 16, 80))
+        self.assertEqual(tuple(embeds[1].shape), (2, 80))
+        expected = model.encode_images(image[None])[0]
+        self.assertTrue(torch.equal(embeds[0][2:18], expected))
 
 
 if __name__ == "__main__":
