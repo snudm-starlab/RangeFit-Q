@@ -40,7 +40,16 @@ ScienceQA test split (4,241 questions), greedy decoding.
 | **RangeFit-Q (ours)** | 4/4 | yes | **81.99** |
 
 The linear layers of the LLM and the multimodal projector are quantized (W4A4); the CLIP vision tower,
-the embeddings, the lm_head and the KV cache stay in FP16.
+the embeddings, the lm_head and the KV cache stay in FP16.  With `--all-weights` the weights of the CLIP
+vision tower, the embeddings and the lm_head are stored in INT4 as well (weight-only).
+
+| Compression (W4A4 vs. FP16) | FP16 | RangeFit-Q | RangeFit-Q `--all-weights` |
+|---|---|---|---|
+| Weight memory, whole model | 26.65 GB | 7.62 GB (3.50x) | 6.67 GB (3.99x) |
+| Weight memory, quantized linear layers | 25.39 GB | 6.36 GB (3.99x) | - |
+| Bit operations per generated token (context 512) | 3,344 G | 299 G (11.2x) | 267 G (12.5x) |
+
+The weight memory includes one FP32 scale per output channel.
 
 ## Prerequisites
 
@@ -91,8 +100,23 @@ bash scripts/eval_scienceqa.sh rangefit 1 2 1
 cd src && python score_results.py ../results/rangefit_test.c0.jsonl ../results/rangefit_test.c1.jsonl
 ```
 
-`src/main.py` exposes all options (e.g. `--act-clip`, `--act-midrise`, `--save-quantized`,
-`--load-quantized`); run `python main.py --help` in `src/`.
+Check the merged result against the target accuracy (81.5%):
+
+```shell
+bash scripts/verify_targets.sh rangefit
+```
+
+`src/main.py` exposes all options (e.g. `--act-clip`, `--act-midrise`, `--all-weights`,
+`--save-quantized`, `--load-quantized`); run `python main.py --help` in `src/`.
+Adding `--slots 1` evaluates one question at a time and prints the peak GPU memory of that setting.
+
+### Demo
+
+Answer a few ScienceQA test questions with the quantized model and print the responses:
+
+```shell
+cd src && python demo.py --method rangefit --data-dir ../data/scienceqa --ids 5 14
+```
 
 ### Compression
 
@@ -121,14 +145,15 @@ vlm_compression/
 │   ├── download_scienceqa.sh     # downloads the ScienceQA benchmark
 │   ├── eval_scienceqa.sh         # quantization + ScienceQA evaluation
 │   ├── report_compression.sh     # memory / BOPs of FP16 vs. W4A4
-│   └── run_unittest.sh           # unit tests
+│   ├── run_unittest.sh           # unit tests
+│   └── verify_targets.sh         # checks the target accuracy
 ├── src/
 │   ├── rangefit/
 │   │   ├── hadamard.py           # Hadamard matrices and fast transforms
 │   │   ├── rotation.py           # rotations fused into the LLaVA weights
 │   │   ├── quantizer.py          # weight / activation quantizers (RangeFit range)
 │   │   ├── triton_kernels.py     # fused GPU kernels
-│   │   ├── qlinear.py            # quantized linear layer
+│   │   ├── qlinear.py            # quantized linear layer and embedding table
 │   │   ├── quantize_model.py     # W4A4 pipeline (rotate, wrap, quantize, save/load)
 │   │   ├── llava_model.py        # LLaVA model definition and loading
 │   │   ├── prompting.py          # LLaVA chat prompt and tokenization
@@ -136,11 +161,15 @@ vlm_compression/
 │   │   ├── engine.py             # batched greedy decoding engine
 │   │   └── compression.py        # memory and BOPs accounting
 │   ├── main.py                   # quantization + evaluation entry point
+│   ├── demo.py                   # answers single ScienceQA questions
 │   ├── score_results.py          # merges and scores chunked results
+│   ├── verify_targets.py         # checks the target accuracy
 │   ├── report_compression.py     # compression report
 │   └── unit_test.py              # unit tests
+├── fig/                          # figures of the README
 ├── .pylintrc                     # pylint configuration
 ├── LICENSE                       # license for the use of the code
 ├── README.md                     # readme file
-└── requirements.txt              # required packages
+├── requirements.txt              # required packages
+└── requirements-dev.txt          # development tools (pylint, black)
 ```
