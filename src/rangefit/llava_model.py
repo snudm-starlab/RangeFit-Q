@@ -119,3 +119,27 @@ class LlavaLlamaForCausalLM(LlamaPreTrainedModel):
         :return: tensor (batch, num_patches, hidden_size)
         """
         return self.model.mm_projector(self.model.vision_tower(images))
+
+
+def load_llava(model_path, vision_device="cuda", verbose=True):
+    """Loads a LLaVA checkpoint in fp16.
+
+    The LLM stays on the CPU so that the offline transforms (rotation, weight quantization) can be applied
+    before it is moved to the GPU; the CLIP vision tower is placed on `vision_device`.
+
+    :param model_path: Hugging Face name or local path of the LLaVA checkpoint
+    :param vision_device: device of the vision tower
+    :param verbose: print the loading time
+    :return: tuple (tokenizer, model, image_processor)
+    """
+    start = time.time()
+    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+    model = LlavaLlamaForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, torch_dtype=torch.float16)
+    config = model.config
+    encoder = CLIPVisionEncoder(config.mm_vision_tower, getattr(config, "mm_vision_select_layer", -2),
+                                getattr(config, "mm_vision_select_feature", "patch"))
+    model.get_model().vision_tower = encoder.to(device=vision_device, dtype=torch.float16)
+    model.eval()
+    if verbose:
+        print(f"[load] {model_path} in {time.time() - start:.0f}s", flush=True)
+    return tokenizer, model, encoder.image_processor
