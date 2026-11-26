@@ -111,7 +111,9 @@ def decode_step_bops(model, context_len, w_bits=None):
     """
     decoder = model.get_model()
     linears = [m for layer in decoder.layers for m in layer.modules() if isinstance(m, nn.Linear)]
-    linears += [m for layer in decoder.layers for m in layer.modules() if isinstance(m, QuantLinear)]
+    linears += [
+        m for layer in decoder.layers for m in layer.modules() if isinstance(m, QuantLinear)
+    ]
     linears.append(model.lm_head)
     fp16 = quant = 0.0
     for module in linears:

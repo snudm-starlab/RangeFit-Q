@@ -50,7 +50,9 @@ def build_meta_model(model_path):
     vision_config = CLIPVisionConfig.from_pretrained(config.mm_vision_tower)
     with torch.device("meta"):
         model = LlavaLlamaForCausalLM(config)
-        holder = torch.nn.Module()  # same attribute layout as rangefit.llava_model.CLIPVisionEncoder
+        holder = (
+            torch.nn.Module()
+        )  # same attribute layout as rangefit.llava_model.CLIPVisionEncoder
         holder.vision_tower = CLIPVisionModel(vision_config)
         model.get_model().vision_tower = holder
     return model

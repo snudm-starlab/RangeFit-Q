@@ -21,7 +21,8 @@ rangefit/quantize_model.py
 Quantized: every linear layer of the LLM decoder (q/k/v/o/gate/up/down) and the multimodal projector
 (weights INT4 per output channel, activations INT4 per token).  Kept in fp16 by default: the CLIP
 vision tower, the token embeddings, the lm_head, the RMSNorms and the KV cache (with
-QuantConfig.all_weights the weights of the vision tower, the embeddings and the lm_head are INT4 too).
+QuantConfig.all_weights the weights of the vision tower, the embeddings and the lm_head are INT4
+too).
 """
 
 import gc
