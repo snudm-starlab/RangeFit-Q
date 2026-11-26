@@ -242,7 +242,6 @@ class LlavaEngine:
         """Runs one decode step for all active slots and appends the generated tokens."""
         tokens = torch.full((self.num_slots,), self.tokenizer.eos_token_id, dtype=torch.long)
         positions = torch.zeros(self.num_slots, dtype=torch.long)
-        mask = None
         longest = max(state["len"] + 1 for state in active.values())
         kv_len = min(self.max_len, int(math.ceil(longest / self.bucket)) * self.bucket)
         mask = torch.zeros(self.num_slots, 1, 1, kv_len, dtype=torch.bool)
@@ -277,9 +276,8 @@ class LlavaEngine:
         while queue or active:
             if free and queue:
                 self._start(queue, free, active)
-            finished = self._finish(active, free, callback)
-            for _ in finished:
-                results.update(finished)
+            for sample_id, text in self._finish(active, free, callback).items():
+                results[sample_id] = text
                 if log_every and len(results) % log_every == 0:
                     elapsed = time.time() - start
                     print(f"[engine] {len(results)}/{len(samples)} done, {elapsed:.0f}s, "
