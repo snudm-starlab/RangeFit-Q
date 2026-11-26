@@ -20,6 +20,8 @@ rangefit/quantizer.py
     - Activation quantizers (per-token INT4: max-based range of QuaRot and the RangeFit range)
     - 4-bit packing of the integer weight codes
 """
+import functools
+
 import torch
 
 
@@ -169,6 +171,7 @@ def fake_quantize_activation(x, bits=4, clip=1.0, use_rms=False, midrise=False):
     return out.to(x.dtype)
 
 
+@functools.lru_cache(maxsize=None)
 def _triton_available():
     """Returns True if the Triton kernels can be imported."""
     try:
