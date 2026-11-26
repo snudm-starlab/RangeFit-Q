@@ -34,6 +34,7 @@ import unittest.mock
 
 import torch
 
+import demo
 import main
 import report_compression
 import score_results
@@ -1120,6 +1121,37 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(tuple(embeds[1].shape), (2, 80))
         expected = model.encode_images(image[None])[0]
         self.assertTrue(torch.equal(embeds[0][2:18], expected))
+
+    def test_prefill_batch_and_bucket(self):
+        """Other prefill batch sizes and KV buckets give the same greedy outputs."""
+        reference = self.make_engine().run(self.samples, log_every=0)
+        other = self.make_engine(prefill_batch=1, bucket=16).run(self.samples, log_every=0)
+        self.assertEqual(other, reference)
+        with self.assertRaises(ValueError):
+            self.make_engine(prefill_batch=0)
+
+
+class TestDemo(unittest.TestCase):
+    """Tests of demo.py."""
+
+    def test_describe(self):
+        """describe shows the question, the response and whether the parsed answer is correct."""
+        problem = {"question": "Which?", "hint": "", "choices": ["a", "b"], "answer": 1, "image": None}
+        text = demo.describe(problem, "ANSWER: B.")
+        self.assertIn("Q: Which?", text)
+        self.assertTrue(text.endswith("predicted B, answer B -> correct"))
+        self.assertIn("-> wrong", demo.describe(problem, "ANSWER: A."))
+
+    def test_demo_main(self):
+        """The demo answers the requested tiny ScienceQA problems on the CPU."""
+        argv = ["demo.py", "--model-path", _Assets.path("llava"), "--data-dir",
+                _Assets.path("scienceqa"), "--device", "cpu", "--no-graph", "--max-new-tokens", "3",
+                "--max-len", "256", "--ids", "1", "2"]
+        with unittest.mock.patch("sys.argv", argv), unittest.mock.patch("builtins.print") as out:
+            demo.main()
+        printed = [call.args[0] for call in out.call_args_list if call.args]
+        self.assertTrue(any(line.startswith("--- problem 1") for line in printed))
+        self.assertTrue(any(line.startswith("--- problem 2") for line in printed))
 
 
 class TestCompression(unittest.TestCase):
