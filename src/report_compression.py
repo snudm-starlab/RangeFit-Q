@@ -27,6 +27,7 @@ Example:
 """
 
 import argparse
+import dataclasses
 
 import torch
 from transformers import CLIPVisionConfig, CLIPVisionModel
@@ -49,7 +50,9 @@ def build_meta_model(model_path):
     vision_config = CLIPVisionConfig.from_pretrained(config.mm_vision_tower)
     with torch.device("meta"):
         model = LlavaLlamaForCausalLM(config)
-        model.get_model().vision_tower = CLIPVisionModel(vision_config)
+        holder = torch.nn.Module()  # same attribute layout as rangefit.llava_model.CLIPVisionEncoder
+        holder.vision_tower = CLIPVisionModel(vision_config)
+        model.get_model().vision_tower = holder
     return model
 
 
@@ -84,11 +87,14 @@ def main():
     parser.add_argument("--model-path", default=DEFAULT_MODEL)
     parser.add_argument("--method", default="rangefit", choices=sorted(PRESETS))
     parser.add_argument(
+        "--all-weights", action="store_true", help="INT4 weights for CLIP, embeddings and lm_head"
+    )
+    parser.add_argument(
         "--context-len", type=int, default=512, help="KV length of the decoding step"
     )
     args = parser.parse_args()
     model = build_meta_model(args.model_path)
-    config = PRESETS[args.method]
+    config = dataclasses.replace(PRESETS[args.method], all_weights=args.all_weights)
     wrap_linears(model, config, config.rotate)
     report = compression_report(model, config.w_bits, args.context_len)
     print(

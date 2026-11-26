@@ -77,6 +77,11 @@ def build_parser():
     )
     parser.add_argument("--no-rotate", action="store_true", help="disable the Hadamard rotations")
     parser.add_argument(
+        "--all-weights",
+        action="store_true",
+        help="also store the CLIP vision tower, the embeddings and the lm_head with INT4 weights",
+    )
+    parser.add_argument(
         "--save-quantized", default="", help="save the INT4 weight codes to this file"
     )
     parser.add_argument(
@@ -127,7 +132,11 @@ def resolve_config(args):
     }
     overrides = {key: value for key, value in overrides.items() if value is not None}
     return dataclasses.replace(
-        PRESETS[args.method], rot_seed=args.rot_seed, rotate=not args.no_rotate, **overrides
+        PRESETS[args.method],
+        rot_seed=args.rot_seed,
+        rotate=not args.no_rotate,
+        all_weights=args.all_weights,
+        **overrides,
     )
 
 
