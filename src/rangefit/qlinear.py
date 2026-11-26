@@ -73,6 +73,27 @@ class QuantLinear(nn.Module):
         """
         return F.linear(self.quantize_input(x), self.get_weight(), self.bias)
 
+    @torch.no_grad()
+    def quantize_weight(self, bits=4, device="cuda", mse=True):
+        """Quantizes the weight with RTN (computed on `device`) and keeps the packed 4-bit codes.
+
+        :param bits: number of weight bits (only 4 is packed)
+        :param device: device used for the computation
+        :param mse: use the MSE clipping search
+        """
+        dequant, info = quantize_weight_rtn(self.weight.data.to(device), bits=bits, mse=mse)
+        self.weight.data = dequant.to(self.weight.device)
+        if bits == 4:
+            self.weight_codes = {"packed": pack_int4(info["codes"]).cpu(), "scale": info["scale"].float().cpu()}
+
+    def load_weight_codes(self, codes):
+        """Sets the weight from packed 4-bit codes (as produced by `quantize_weight`).
+
+        :param codes: dict with "packed" (uint8, (out, in // 2)) and "scale" (float32, (out, 1))
+        """
+        self.weight.data = unpack_int4(codes["packed"], codes["scale"], self.weight.dtype).to(self.weight.device)
+        self.weight_codes = codes
+
     def get_weight(self):
         """Returns the (dequantized) weight matrix used by the GEMM."""
         return self.weight
