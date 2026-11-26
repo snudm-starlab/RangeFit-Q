@@ -22,6 +22,9 @@ A Hadamard matrix of size n = K * M is built as the Kronecker product of a Paley
 (K - 1 is a prime with K - 1 = 3 mod 4) and a Sylvester matrix of order M (a power of two).
 All transforms in this module are orthonormal (scaled by 1 / sqrt(n)).
 """
+import functools
+import math
+
 import torch
 
 
@@ -72,3 +75,48 @@ def paley_matrix(prime):
     mat[1:, 1:] = torch.tensor(chi, dtype=torch.float64)[(idx[None, :] - idx[:, None]) % prime]
     mat += torch.eye(order, dtype=torch.float64)
     return mat
+
+
+@functools.lru_cache(maxsize=None)
+def hadamard_factor(size):
+    """Splits `size` into (K, M) with size = K * M, M a power of two and K a Paley order (or 1).
+
+    M is taken as large as possible; factors of two are moved from M to K until K - 1 is a prime
+    with K - 1 = 3 mod 4.
+
+    :param size: dimension of the Hadamard transform
+    :return: tuple (K, M)
+    """
+    pow2 = 1
+    while size % (2 * pow2) == 0:
+        pow2 *= 2
+    rest = size // pow2
+    if rest == 1:
+        return 1, pow2
+    while pow2 >= 1:
+        if is_prime(rest - 1) and (rest - 1) % 4 == 3:
+            return rest, pow2
+        rest *= 2
+        pow2 //= 2
+    raise ValueError(f"no Hadamard construction for size {size}")
+
+
+@functools.lru_cache(maxsize=None)
+def _factor_matrices(size, device_str):
+    """Returns the unnormalized (Paley, Sylvester) factors of the size-`size` Hadamard matrix."""
+    paley_order, pow2 = hadamard_factor(size)
+    left = paley_matrix(paley_order - 1) if paley_order > 1 else torch.ones(1, 1, dtype=torch.float64)
+    right = sylvester_matrix(pow2)
+    return left.to(device_str), right.to(device_str)
+
+
+def hadamard_matrix(size, dtype=torch.float64, device="cpu"):
+    """Builds the orthonormal Hadamard matrix H_n = (H_K kron H_M) / sqrt(n).
+
+    :param size: dimension n
+    :param dtype: dtype of the returned matrix
+    :param device: device of the returned matrix
+    :return: tensor of shape (size, size) with H @ H^T = I
+    """
+    left, right = _factor_matrices(size, str(device))
+    return (torch.kron(left, right) / math.sqrt(size)).to(dtype)
