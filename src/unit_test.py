@@ -27,7 +27,7 @@ import unittest
 
 import torch
 
-from rangefit import hadamard, qlinear, quantizer
+from rangefit import hadamard, llava_model, qlinear, quantize_model, quantizer, rotation
 
 
 class TestHadamard(unittest.TestCase):
@@ -406,6 +406,99 @@ class TestQuantLinear(unittest.TestCase):
         expected = before.cuda()(x)
         module.to_packed("cuda")
         self.assertTrue(torch.equal(module(x), expected))
+
+
+def tiny_config(**overrides):
+    """Returns the configuration of a tiny LLaVA-LLaMA model (sizes with non-power-of-two Hadamards)."""
+    values = {"vocab_size": 96, "hidden_size": 80, "intermediate_size": 160, "num_hidden_layers": 2,
+              "num_attention_heads": 4, "max_position_embeddings": 256, "mm_hidden_size": 24,
+              "rms_norm_eps": 1e-6, "pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2,
+              "mm_vision_tower": "", "mm_vision_select_layer": -2, "mm_vision_select_feature": "patch"}
+    values.update(overrides)
+    return llava_model.LlavaConfig(**values)
+
+
+def tiny_llava(seed=0, **overrides):
+    """Builds a random fp16 tiny LLaVA-LLaMA model (random RMSNorm gains, no vision tower)."""
+    torch.manual_seed(seed)
+    model = llava_model.LlavaLlamaForCausalLM(tiny_config(**overrides))
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "norm" in name:
+                param.uniform_(0.5, 1.5)
+            else:
+                param.normal_(0.0, 0.2)
+    return model.half().eval()
+
+
+def reference_logits(model, input_ids):
+    """Computes the logits with the Hugging Face LlamaModel forward (no engine, no KV cache)."""
+    with torch.no_grad():
+        hidden = model.get_model()(input_ids=input_ids).last_hidden_state
+        return model.lm_head(hidden).float()
+
+
+def relative_error(actual, expected):
+    """Maximum absolute difference divided by the maximum magnitude of `expected`."""
+    return ((actual - expected).abs().max() / expected.abs().max()).item()
+
+
+class TestRotation(unittest.TestCase):
+    """Tests of rangefit.rotation (computational invariance of the rotated model)."""
+
+    def setUp(self):
+        """Creates a tiny model and a random token sequence."""
+        self.model = tiny_llava()
+        self.ids = torch.randint(3, 96, (2, 9))
+
+    def test_random_signs(self):
+        """random_signs is reproducible, has +-1 entries and depends on the seed."""
+        first = rotation.random_signs(64, 0)
+        self.assertTrue(torch.equal(first, rotation.random_signs(64, 0)))
+        self.assertTrue(torch.equal(first.abs(), torch.ones(64, dtype=torch.float64)))
+        self.assertFalse(torch.equal(first, rotation.random_signs(64, 1)))
+
+    def test_random_hadamard_orthogonal(self):
+        """The randomized Hadamard matrix is orthogonal and equals diag(s) H."""
+        mat = rotation.random_hadamard_matrix(80, seed=3)
+        self.assertTrue(torch.allclose(mat @ mat.t(), torch.eye(80, dtype=torch.float64)))
+        expected = torch.diag(rotation.random_signs(80, 3)) @ hadamard.hadamard_matrix(80)
+        self.assertTrue(torch.allclose(mat, expected))
+
+    def test_fuse_rmsnorm_invariance(self):
+        """Fusing the RMSNorm gains keeps the logits and sets all gains to one."""
+        expected = reference_logits(self.model, self.ids)
+        rotation.fuse_rmsnorm(self.model)
+        self.assertLess(relative_error(reference_logits(self.model, self.ids), expected), 1e-2)
+        for layer in self.model.get_model().layers:
+            self.assertTrue(bool((layer.input_layernorm.weight == 1).all()))
+        self.assertTrue(bool((self.model.get_model().norm.weight == 1).all()))
+
+    def test_rotation_invariance(self):
+        """The rotated model with online Hadamards (no quantization) computes the same logits."""
+        expected = reference_logits(self.model, self.ids)
+        config = quantize_model.QuantConfig(w_bits=16, a_bits=16)
+        quantize_model.apply_rotation(self.model, config, device="cpu")
+        quantize_model.wrap_linears(self.model, config, rotated=True)
+        self.assertLess(relative_error(reference_logits(self.model, self.ids), expected), 2e-2)
+
+    def test_rotation_changes_weights(self):
+        """The rotation really modifies the weights (the test above is not trivial)."""
+        before = self.model.get_model().layers[0].self_attn.q_proj.weight.data.clone()
+        quantize_model.apply_rotation(self.model, quantize_model.QuantConfig(), device="cpu")
+        after = self.model.get_model().layers[0].self_attn.q_proj.weight.data
+        self.assertGreater((after.float() - before.float()).abs().max().item(), 1e-2)
+
+    def test_projector_invariance(self):
+        """The rotated projector with its online input Hadamard outputs the original output times R1."""
+        features = torch.randn(3, 24).half()
+        expected = self.model.get_model().mm_projector(features).double()
+        config = quantize_model.QuantConfig(w_bits=16, a_bits=16)
+        quantize_model.apply_rotation(self.model, config, device="cpu")
+        quantize_model.wrap_linears(self.model, config, rotated=True)
+        rot1 = rotation.random_hadamard_matrix(80, config.rot_seed)
+        actual = self.model.get_model().mm_projector(features).double()
+        self.assertLess(relative_error(actual, expected @ rot1), 1e-2)
 
 
 if __name__ == "__main__":
