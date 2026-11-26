@@ -5,7 +5,7 @@ Accurate W4A4 Quantization of Vision-Language Models).
 RangeFit-Q quantizes both the weights and the activations of a vision-language model (VLM) to 4 bits,
 so that every linear layer can run as an INT4 x INT4 matrix multiplication.
 
-<!-- ![Overview of RangeFit-Q](./fig/rangefit.png) -->
+![Overview of RangeFit-Q](./fig/rangefit.png)
 
 ## Overview
 
