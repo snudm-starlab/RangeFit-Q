@@ -23,6 +23,7 @@ Expected layout of the official ScienceQA release:
 """
 import json
 import os
+import re
 
 from PIL import Image
 
@@ -110,3 +111,27 @@ def build_samples(problems, ids, tokenizer, image_processor, image_dir, split):
         samples.append({"id": pid, "input_ids": tokenize_with_image(prompt, tokenizer), "image": image,
                         "prompt": IMAGE_TOKEN + "\n" + shown if has_image else shown})
     return samples
+
+
+def extract_answer(text):
+    """Parses the predicted option letter from a generated response.
+
+    The LLaVA ScienceQA models end their response with "ANSWER: X."; "The answer is X" and a trailing
+    single letter are accepted as fall-backs.  The last match wins.
+
+    :param text: generated response
+    :return: option letter ("A" ... "E") or None if no answer can be parsed
+    """
+    if not text:
+        return None
+    found = re.findall(r"ANSWER\s*:\s*([A-E])", text, flags=re.IGNORECASE)
+    if found:
+        return found[-1].upper()
+    found = re.findall(r"The\s+answer\s+is\s*([A-E])", text, flags=re.IGNORECASE)
+    if found:
+        return found[-1].upper()
+    letters = "".join(OPTIONS)
+    match = re.search(rf"\b([{letters}])\b\s*[\.)]?\s*$", text.strip(), flags=re.IGNORECASE)
+    if match:
+        return match.group(1).upper()
+    return None
