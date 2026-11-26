@@ -23,6 +23,7 @@ Run from the src directory:
     python -m unittest unit_test.py
 """
 
+import json
 import math
 import os
 import tempfile
@@ -34,6 +35,8 @@ import torch
 
 import main
 import report_compression
+import score_results
+import verify_targets
 from rangefit import (
     compression,
     engine,
@@ -1272,6 +1275,82 @@ class TestMain(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             main.main()
+
+
+def _write_jsonl(path, records):
+    """Writes records as one JSON object per line (test helper)."""
+    with open(path, "w", encoding="utf-8") as file:
+        for record in records:
+            file.write(json.dumps(record) + "\n")
+
+
+class TestScoringScripts(unittest.TestCase):
+    """Tests of score_results.py and verify_targets.py."""
+
+    def setUp(self):
+        """Writes two chunk files in a temporary directory (question 2 answered twice)."""
+        self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.files = [os.path.join(self.tmp.name, f"c{i}.jsonl") for i in range(2)]
+        _write_jsonl(
+            self.files[0],
+            [
+                {"question_id": "1", "text": "ANSWER: B."},
+                {"question_id": "2", "text": "ANSWER: A."},
+            ],
+        )
+        _write_jsonl(
+            self.files[1],
+            [
+                {"question_id": "2", "text": "ANSWER: B."},
+                {"question_id": "3", "text": "ANSWER: B."},
+            ],
+        )
+
+    def tearDown(self):
+        """Removes the temporary directory."""
+        self.tmp.cleanup()
+
+    def test_merge_records(self):
+        """Merging keeps one record per question and the later answer wins."""
+        records = score_results.merge_records(self.files)
+        self.assertEqual(len(records), 3)
+        self.assertEqual({r["question_id"]: r["text"] for r in records}["2"], "ANSWER: B.")
+
+    def test_score_results_main(self):
+        """score_results.py prints the merged accuracy."""
+        argv = ["score_results.py", *self.files, "--data-dir", _Assets.path("scienceqa")]
+        with unittest.mock.patch("sys.argv", argv), unittest.mock.patch("builtins.print") as out:
+            score_results.main()
+        self.assertIn("ALL=100.00", out.call_args_list[-1].args[0])
+
+    def test_check_accuracy(self):
+        """check_accuracy passes at or above the target and fails below it or on missing
+        questions."""
+        result = {"ALL": 81.99, "n": 4241, "correct": 3477}
+        self.assertTrue(verify_targets.check_accuracy(result)[0])
+        self.assertFalse(verify_targets.check_accuracy(dict(result, ALL=81.49))[0])
+        passed, messages = verify_targets.check_accuracy(dict(result, n=4000))
+        self.assertFalse(passed)
+        self.assertTrue(messages[0].startswith("FAIL"))
+
+    def test_verify_targets_main(self):
+        """verify_targets.py exits normally when the target is met and with status 1 otherwise."""
+        base = [
+            "verify_targets.py",
+            *self.files,
+            "--data-dir",
+            _Assets.path("scienceqa"),
+            "--expect",
+            "3",
+        ]
+        with unittest.mock.patch("sys.argv", base), unittest.mock.patch("builtins.print"):
+            verify_targets.main()
+        with (
+            unittest.mock.patch("sys.argv", base[:2] + base[3:]),
+            unittest.mock.patch("builtins.print"),
+            self.assertRaises(SystemExit),
+        ):
+            verify_targets.main()
 
 
 if __name__ == "__main__":
