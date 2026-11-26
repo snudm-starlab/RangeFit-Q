@@ -27,7 +27,7 @@ import unittest
 
 import torch
 
-from rangefit import hadamard, quantizer
+from rangefit import hadamard, qlinear, quantizer
 
 
 class TestHadamard(unittest.TestCase):
@@ -310,6 +310,102 @@ class TestActivationQuantizer(unittest.TestCase):
         out = torch.empty(48, 2048, dtype=torch.float16, device="cuda")
         dequantize_int4_triton(packed, info["scale"].float().reshape(-1).cuda(), out)
         self.assertTrue(torch.equal(out.cpu(), dequant))
+
+
+class _CountingQuantizer(torch.nn.Module):
+    """Identity activation quantizer that counts its calls (test helper)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, x):
+        """Returns x and increments the call counter."""
+        self.calls += 1
+        return x
+
+
+class TestQuantLinear(unittest.TestCase):
+    """Tests of rangefit.qlinear.QuantLinear."""
+
+    def setUp(self):
+        """Creates an fp16 linear layer and an input batch."""
+        torch.manual_seed(0)
+        self.linear = torch.nn.Linear(64, 48).half()
+        self.x = torch.randn(3, 5, 64).half()
+
+    def test_no_quantization_matches_linear(self):
+        """Without quantization QuantLinear computes the same output as nn.Linear."""
+        module = qlinear.QuantLinear(self.linear)
+        self.assertTrue(torch.equal(module(self.x), self.linear(self.x)))
+
+    def test_forward_with_pre_and_quantizer(self):
+        """The output equals F.linear(Q_a(pre(x)), W, b)."""
+        pre = hadamard.OnlineHadamard(64, "full")
+        act = quantizer.ActQuantizer(4, 2.6, use_rms=True, midrise=True)
+        module = qlinear.QuantLinear(self.linear, act, pre)
+        expected = torch.nn.functional.linear(act(pre(self.x)), self.linear.weight, self.linear.bias)
+        self.assertTrue(torch.equal(module(self.x), expected))
+
+    def test_shared_input_quantized_once(self):
+        """Layers sharing an input dictionary quantize the same tensor only once."""
+        counter = _CountingQuantizer()
+        share = {}
+        first = qlinear.QuantLinear(self.linear, counter)
+        second = qlinear.QuantLinear(torch.nn.Linear(64, 16).half(), counter)
+        first.share = second.share = share
+        first(self.x)
+        second(self.x)
+        self.assertEqual(counter.calls, 1)
+        second(self.x.clone())
+        self.assertEqual(counter.calls, 2)
+
+    def test_quantize_weight(self):
+        """quantize_weight replaces the weight by its RTN version and keeps the packed codes."""
+        module = qlinear.QuantLinear(self.linear)
+        module.quantize_weight(4, "cpu")
+        expected, _ = quantizer.quantize_weight_rtn(self.linear.weight.data, 4)
+        self.assertTrue(torch.equal(module.weight.data, expected))
+        self.assertEqual(tuple(module.weight_codes["packed"].shape), (48, 32))
+
+    def test_load_weight_codes(self):
+        """Codes saved from one layer reproduce the same weight in a fresh layer."""
+        source = qlinear.QuantLinear(self.linear)
+        source.quantize_weight(4, "cpu")
+        target = qlinear.QuantLinear(torch.nn.Linear(64, 48).half())
+        target.load_weight_codes(source.weight_codes)
+        self.assertTrue(torch.equal(target.weight.data, source.weight.data))
+
+    def test_packed_matches_unpacked(self):
+        """After to_packed the layer computes exactly the same output and frees the fp16 weight."""
+        module = qlinear.QuantLinear(self.linear, quantizer.ActQuantizer(4, 0.9))
+        module.quantize_weight(4, "cpu")
+        before = module(self.x)
+        module.to_packed("cpu")
+        self.assertIsNone(module.weight)
+        self.assertEqual(module.packed_weight.dtype, torch.uint8)
+        self.assertTrue(torch.equal(module(self.x), before))
+
+    def test_to_packed_requires_codes(self):
+        """to_packed fails if the weight has not been quantized."""
+        with self.assertRaises(RuntimeError):
+            qlinear.QuantLinear(self.linear).to_packed("cpu")
+
+    def test_extra_repr(self):
+        """The module description shows the feature sizes."""
+        self.assertIn("in_features=64", qlinear.QuantLinear(self.linear).extra_repr())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    def test_packed_on_gpu(self):
+        """Packed weights on the GPU (Triton dequantization) give the same output as fp16 weights."""
+        module = qlinear.QuantLinear(self.linear, quantizer.ActQuantizer(4, 2.6, True, True))
+        module.quantize_weight(4, "cuda")
+        x = self.x.cuda()
+        before = qlinear.QuantLinear(self.linear, module.act_quantizer)
+        before.weight.data = module.weight.data.clone()
+        expected = before.cuda()(x)
+        module.to_packed("cuda")
+        self.assertTrue(torch.equal(module(x), expected))
 
 
 if __name__ == "__main__":
