@@ -135,3 +135,62 @@ def extract_answer(text):
     if match:
         return match.group(1).upper()
     return None
+
+CATEGORIES = ("NAT", "SOC", "LAN", "TXT", "IMG", "NO", "G1-6", "G7-12", "ALL")
+
+
+def problem_categories(problem):
+    """Returns the ScienceQA reporting categories of a problem.
+
+    Subject: NAT (natural science), SOC (social science), LAN (language science); context: TXT (text
+    context), IMG (image context), NO (no context); grade: G1-6, G7-12; and ALL.
+
+    :param problem: one entry of problems.json
+    :return: list of category names
+    """
+    keys = ["ALL", {"natural science": "NAT", "social science": "SOC"}.get(problem["subject"], "LAN")]
+    if problem["hint"]:
+        keys.append("TXT")
+    if problem["image"] is not None:
+        keys.append("IMG")
+    if not problem["hint"] and problem["image"] is None:
+        keys.append("NO")
+    grade = int(problem["grade"].replace("grade", ""))
+    keys.append("G1-6" if grade <= 6 else "G7-12")
+    return keys
+
+
+def score_predictions(records, problems):
+    """Computes the ScienceQA accuracy (%) overall and per category.
+
+    A response counts as correct only if its parsed option letter is a valid option equal to the answer;
+    unparsable responses count as wrong.
+
+    :param records: iterable of dicts {question_id, text}
+    :param problems: dict from `load_problems`
+    :return: dict category -> accuracy, plus "n" (number of records), "correct" and "parse_fail"
+    """
+    counts = {key: [0, 0] for key in CATEGORIES}
+    fails = 0
+    for record in records:
+        problem = problems[str(record["question_id"])]
+        answer = extract_answer(record["text"])
+        fails += answer is None
+        correct = (answer is not None and answer in OPTIONS[:len(problem["choices"])]
+                   and OPTIONS.index(answer) == problem["answer"])
+        for key in problem_categories(problem):
+            counts[key][0] += correct
+            counts[key][1] += 1
+    result = {key: (100.0 * hit / total if total else float("nan")) for key, (hit, total) in counts.items()}
+    result.update(n=counts["ALL"][1], correct=counts["ALL"][0], parse_fail=fails)
+    return result
+
+
+def format_scores(result):
+    """Formats the result of `score_predictions` as one line.
+
+    :param result: dict from `score_predictions`
+    :return: string such as "NAT=... ALL=81.99 (correct=3477/4241, fail=33)"
+    """
+    accs = " ".join(f"{key}={result[key]:.2f}" for key in CATEGORIES)
+    return f"{accs} (correct={result['correct']}/{result['n']}, fail={result['parse_fail']})"
