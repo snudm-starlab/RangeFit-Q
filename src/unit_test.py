@@ -23,6 +23,8 @@ Run from the src directory:
     python -m unittest unit_test.py
 """
 import math
+import os
+import tempfile
 import unittest
 
 import torch
@@ -499,6 +501,119 @@ class TestRotation(unittest.TestCase):
         rot1 = rotation.random_hadamard_matrix(80, config.rot_seed)
         actual = self.model.get_model().mm_projector(features).double()
         self.assertLess(relative_error(actual, expected @ rot1), 1e-2)
+
+
+class TestQuantizeModel(unittest.TestCase):
+    """Tests of the W4A4 pipeline in rangefit.quantize_model."""
+
+    def setUp(self):
+        """Creates a tiny model and a random token sequence."""
+        self.model = tiny_llava()
+        self.ids = torch.randint(3, 96, (2, 9))
+
+    def test_presets(self):
+        """The presets encode QuaRot (max * 0.9) and RangeFit-Q (2.6 * RMS, midrise)."""
+        quarot, rangefit = quantize_model.PRESETS["quarot"], quantize_model.PRESETS["rangefit"]
+        self.assertEqual((quarot.act_clip, quarot.act_rms, quarot.act_midrise), (0.9, False, False))
+        self.assertEqual((rangefit.act_clip, rangefit.act_rms, rangefit.act_midrise), (2.6, True, True))
+        self.assertEqual((rangefit.w_bits, rangefit.a_bits), (4, 4))
+
+    def test_submodule_helpers(self):
+        """get_submodule and set_submodule follow dotted paths."""
+        layer = self.model.get_model().layers[0]
+        self.assertIs(quantize_model.get_submodule(layer, "mlp.up_proj"), layer.mlp.up_proj)
+        new = torch.nn.Linear(80, 160)
+        quantize_model.set_submodule(layer, "mlp.up_proj", new)
+        self.assertIs(layer.mlp.up_proj, new)
+
+    def test_wrap_linears(self):
+        """Every decoder linear and the projector become QuantLinear with the right online transforms."""
+        quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
+        found = quantize_model.quant_linears(self.model)
+        self.assertEqual(len(found), 2 * 7 + 1)
+        self.assertEqual(found[-1][0], "mm_projector")
+        layer = self.model.get_model().layers[0]
+        self.assertEqual(layer.self_attn.o_proj.pre.mode, "heads")
+        self.assertEqual(layer.mlp.down_proj.pre.size, 160)
+        self.assertIsNone(layer.self_attn.q_proj.pre)
+        self.assertIs(layer.self_attn.q_proj.share, layer.self_attn.v_proj.share)
+        self.assertIs(layer.mlp.gate_proj.share, layer.mlp.up_proj.share)
+        self.assertIsNone(layer.self_attn.o_proj.share)
+        self.assertTrue(layer.mlp.up_proj.act_quantizer.use_rms)
+
+    def test_wrap_without_rotation(self):
+        """Without rotation no online Hadamard is inserted."""
+        quantize_model.wrap_linears(self.model, quantize_model.PRESETS["quarot"], rotated=False)
+        self.assertTrue(all(module.pre is None for _, module in quantize_model.quant_linears(self.model)))
+
+    def test_wrap_rejects_mlp_projector(self):
+        """Only the linear projector of LLaVA-v1 is supported."""
+        self.model.get_model().mm_projector = torch.nn.Sequential(torch.nn.Linear(24, 80))
+        with self.assertRaises(NotImplementedError):
+            quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
+
+    def test_quantize_weights(self):
+        """quantize_weights stores INT4 codes for every QuantLinear."""
+        config = quantize_model.PRESETS["rangefit"]
+        quantize_model.wrap_linears(self.model, config, rotated=False)
+        quantize_model.quantize_weights(self.model, config, device="cpu")
+        for _, module in quantize_model.quant_linears(self.model):
+            self.assertIsNotNone(module.weight_codes)
+
+    def test_quantize_weights_16_bits_noop(self):
+        """With 16-bit weights nothing is quantized."""
+        config = quantize_model.QuantConfig(w_bits=16)
+        quantize_model.wrap_linears(self.model, config, rotated=False)
+        quantize_model.quantize_weights(self.model, config, device="cpu")
+        self.assertTrue(all(m.weight_codes is None for _, m in quantize_model.quant_linears(self.model)))
+
+    def test_pipeline_error_grows_with_fewer_bits(self):
+        """The full pipeline is wired correctly: W8A8 stays close to fp16, W4A4 is finite and less accurate.
+
+        (The advantage of the RangeFit range needs thousands of Gaussian channels; it is tested on the
+        quantizer level in TestActivationQuantizer.)
+        """
+        expected = reference_logits(self.model, self.ids)
+        errors = {}
+        for bits in (8, 4):
+            model = tiny_llava()
+            config = quantize_model.QuantConfig(w_bits=bits, a_bits=bits, act_clip=1.0, act_rms=False,
+                                                act_midrise=False)
+            quantize_model.quantize_llava(model, config, device="cpu")
+            logits = reference_logits(model, self.ids)
+            self.assertTrue(bool(torch.isfinite(logits).all()))
+            errors[bits] = relative_error(logits, expected)
+        self.assertLess(errors[8], 0.15)
+        self.assertGreater(errors[4], errors[8])
+
+    def test_save_and_load(self):
+        """INT4 codes saved after quantization reproduce the same weights in a freshly rotated model."""
+        config = quantize_model.PRESETS["rangefit"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "w4.pt")
+            quantize_model.quantize_llava(self.model, config, device="cpu", save_path=path)
+            other = tiny_llava()
+            quantize_model.quantize_llava(other, config, device="cpu", load_path=path)
+            loaded = quantize_model.load_quantized(other, path)
+        self.assertEqual(loaded, config)
+        for (_, first), (_, second) in zip(quantize_model.quant_linears(self.model),
+                                           quantize_model.quant_linears(other)):
+            self.assertTrue(torch.equal(first.weight.data, second.weight.data))
+        self.assertTrue(torch.equal(reference_logits(self.model, self.ids), reference_logits(other, self.ids)))
+
+    def test_save_requires_codes(self):
+        """Saving a wrapped but unquantized model fails."""
+        config = quantize_model.PRESETS["rangefit"]
+        quantize_model.wrap_linears(self.model, config, rotated=False)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+            quantize_model.save_quantized(self.model, config, os.path.join(tmp, "w4.pt"))
+
+    def test_pack_weights(self):
+        """pack_weights switches all layers to packed storage without changing the logits."""
+        quantize_model.quantize_llava(self.model, quantize_model.PRESETS["rangefit"], device="cpu")
+        expected = reference_logits(self.model, self.ids)
+        self.assertEqual(quantize_model.pack_weights(self.model, "cpu"), 15)
+        self.assertTrue(torch.equal(reference_logits(self.model, self.ids), expected))
 
 
 if __name__ == "__main__":
