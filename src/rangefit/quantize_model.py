@@ -24,6 +24,12 @@ the token embeddings, the lm_head, the RMSNorms and the KV cache.
 """
 from dataclasses import dataclass
 
+from torch import nn
+
+from rangefit.hadamard import OnlineHadamard
+from rangefit.qlinear import QuantLinear
+from rangefit.quantizer import ActQuantizer
+
 LAYER_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                  "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 SHARED_INPUT_GROUPS = (("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
@@ -78,3 +84,59 @@ def set_submodule(module, name, new):
     for part in parts[:-1]:
         module = getattr(module, part)
     setattr(module, parts[-1], new)
+
+
+def make_act_quantizer(config):
+    """Creates the activation quantizer described by a QuantConfig.
+
+    :param config: QuantConfig
+    :return: ActQuantizer
+    """
+    return ActQuantizer(config.a_bits, config.act_clip, config.act_rms, config.act_midrise)
+
+
+def wrap_linears(model, config, rotated):
+    """Replaces the target nn.Linear modules by QuantLinear (online Hadamard + activation quantizer).
+
+    :param model: LLaVA-LLaMA model (modified in place)
+    :param config: QuantConfig
+    :param rotated: the rotations have been fused, so the online Hadamards must be applied
+    """
+    cfg = model.config
+    decoder = model.get_model()
+    for layer in decoder.layers:
+        for name in LAYER_LINEARS:
+            pre = None
+            if rotated and name == "self_attn.o_proj":
+                pre = OnlineHadamard(cfg.hidden_size, "heads", cfg.num_attention_heads)
+            if rotated and name == "mlp.down_proj":
+                pre = OnlineHadamard(cfg.intermediate_size, "full")
+            set_submodule(layer, name, QuantLinear(get_submodule(layer, name), make_act_quantizer(config), pre))
+        for group in SHARED_INPUT_GROUPS:
+            share = {}
+            for name in group:
+                get_submodule(layer, name).share = share
+    if config.quantize_projector:
+        projector = decoder.mm_projector
+        if not isinstance(projector, nn.Linear):
+            raise NotImplementedError("only the linear projector of LLaVA-v1 is supported")
+        pre = OnlineHadamard(projector.in_features, "full") if rotated else None
+        decoder.mm_projector = QuantLinear(projector, make_act_quantizer(config), pre)
+
+
+def quant_linears(model):
+    """Lists the QuantLinear modules of the model in a fixed order (layers first, then the projector).
+
+    :param model: LLaVA-LLaMA model
+    :return: list of (name, QuantLinear)
+    """
+    decoder = model.get_model()
+    found = []
+    for index, layer in enumerate(decoder.layers):
+        for name in LAYER_LINEARS:
+            module = get_submodule(layer, name)
+            if isinstance(module, QuantLinear):
+                found.append((f"layers.{index}.{name}", module))
+    if isinstance(decoder.mm_projector, QuantLinear):
+        found.append(("mm_projector", decoder.mm_projector))
+    return found
