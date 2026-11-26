@@ -27,7 +27,6 @@ import os
 from dataclasses import asdict, dataclass
 
 import torch
-
 from torch import nn
 
 from rangefit.hadamard import OnlineHadamard
@@ -224,3 +223,29 @@ def pack_weights(model, device="cuda"):
             count += 1
     gc.collect()
     return count
+
+
+def quantize_llava(model, config, device="cuda", load_path=None, save_path=None):
+    """Runs the whole W4A4 pipeline on a freshly loaded fp16 LLaVA model.
+
+    1. fuse the RMSNorm gains and the randomized Hadamard rotations (if config.rotate),
+    2. wrap the linear layers into QuantLinear with online Hadamards and activation quantizers,
+    3. quantize the weights with RTN (or load INT4 codes saved earlier).
+
+    :param model: LLaVA-LLaMA model loaded with `load_llava` (modified in place)
+    :param config: QuantConfig
+    :param device: device used for the offline computations
+    :param load_path: optional file of `save_quantized` to load instead of quantizing
+    :param save_path: optional file to save the INT4 codes to
+    :return: the model
+    """
+    if config.rotate:
+        apply_rotation(model, config, device)
+    wrap_linears(model, config, config.rotate)
+    if load_path:
+        load_quantized(model, load_path)
+    else:
+        quantize_weights(model, config, device)
+    if save_path:
+        save_quantized(model, config, save_path)
+    return model
