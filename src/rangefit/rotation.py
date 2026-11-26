@@ -80,3 +80,35 @@ def fuse_rmsnorm(model):
         layer.post_attention_layernorm.weight.data.fill_(1.0)
     _scale_input_columns(model.lm_head, decoder.norm.weight.data.double())
     decoder.norm.weight.data.fill_(1.0)
+
+
+def _transform_weight(linear, device, right=None, left=None, bias_right=None):
+    """Replaces W by left @ (W @ right) (computed in float64 on `device`, stored in fp16).
+
+    :param linear: nn.Linear to modify in place
+    :param device: device used for the computation
+    :param right: (in, in) matrix or a callable applied to the rows of W
+    :param left: (out, out) matrix applied on the output side
+    :param bias_right: (out, out) matrix applied to the bias (b <- b @ bias_right)
+    """
+    weight = linear.weight.data.to(device).double()
+    if right is not None:
+        weight = right(weight) if callable(right) else weight @ right
+    if left is not None:
+        weight = left @ weight
+    linear.weight.data = weight.to(torch.float16).to(linear.weight.device)
+    if linear.bias is not None and bias_right is not None:
+        bias = linear.bias.data.to(device).double() @ bias_right
+        linear.bias.data = bias.to(torch.float16).to(linear.bias.device)
+
+
+def _rotate_rows(weight, rotation, device, block):
+    """In-place weight <- weight @ rotation, processed `block` rows at a time to bound GPU memory."""
+    for start in range(0, weight.shape[0], block):
+        rows = weight[start:start + block].to(device).double() @ rotation
+        weight[start:start + block] = rows.to(weight.dtype).to(weight.device)
+
+
+def _full_hadamard(weight):
+    """Right-multiplies the rows of `weight` by the Hadamard matrix of their length."""
+    return hadamard_transform(weight, weight.shape[1])
