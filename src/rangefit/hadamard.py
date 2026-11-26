@@ -152,3 +152,45 @@ def hadamard_transform(x, size=None):
     if paley_order > 1:
         mat = left_t @ mat
     return mat.reshape(shape)
+
+
+class OnlineHadamard(torch.nn.Module):
+    """Hadamard transform applied online (at inference time) to the input of a linear layer.
+
+    mode "full": x @ H_n over the whole last dimension (used before down_proj and the projector).
+    mode "heads": the last dimension is viewed as (num_heads, head_dim) and the Hadamard transform
+    mixes the heads axis only (used before o_proj).
+    The transform runs in the input dtype (fp16 matmuls with fp32 accumulation on GPUs).
+    """
+
+    def __init__(self, size, mode="full", num_heads=None):
+        """Creates the module.
+
+        :param size: dimension of the input features
+        :param mode: "full" or "heads"
+        :param num_heads: number of attention heads (mode "heads" only)
+        """
+        super().__init__()
+        if mode not in ("full", "heads"):
+            raise ValueError(f"unknown mode {mode}")
+        if mode == "heads" and (num_heads is None or size % num_heads != 0):
+            raise ValueError("mode 'heads' needs num_heads dividing size")
+        self.size = size
+        self.mode = mode
+        self.num_heads = num_heads
+
+    def forward(self, x):
+        """Applies the transform.
+
+        :param x: tensor whose last dimension is `size`
+        :return: transformed tensor of the same shape
+        """
+        if self.mode == "full":
+            return hadamard_transform(x, self.size)
+        shape = x.shape
+        mat = x.reshape(*shape[:-1], self.num_heads, shape[-1] // self.num_heads).transpose(-1, -2)
+        return hadamard_transform(mat, self.num_heads).transpose(-1, -2).reshape(shape)
+
+    def extra_repr(self):
+        """Returns the module description used by print(module)."""
+        return f"size={self.size}, mode={self.mode}, num_heads={self.num_heads}"
