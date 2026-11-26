@@ -23,8 +23,13 @@ Example:
 """
 import argparse
 import dataclasses
+import time
 
-from rangefit.quantize_model import PRESETS
+import torch
+
+from rangefit.llava_model import load_llava
+
+from rangefit.quantize_model import PRESETS, pack_weights, quantize_llava
 
 DEFAULT_MODEL = "liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3"
 
@@ -78,3 +83,36 @@ def resolve_config(args):
     overrides = {key: value for key, value in overrides.items() if value is not None}
     return dataclasses.replace(PRESETS[args.method], rot_seed=args.rot_seed, rotate=not args.no_rotate,
                                **overrides)
+
+
+def prepare_model(args, config):
+    """Loads LLaVA, applies the quantization method and moves the model to the GPU.
+
+    :param args: parsed arguments
+    :param config: QuantConfig or None (fp16)
+    :return: tuple (tokenizer, model, image_processor)
+    """
+    tokenizer, model, image_processor = load_llava(args.model_path, vision_device=args.device)
+    if config is not None:
+        start = time.time()
+        quantize_llava(model, config, args.device, load_path=args.load_quantized or None,
+                       save_path=args.save_quantized or None)
+        print(f"[quant] {config} prepared in {time.time() - start:.0f}s", flush=True)
+        if args.quantize_only:
+            return tokenizer, model, image_processor
+        print(f"[quant] {pack_weights(model, args.device)} linear layers in packed 4-bit mode", flush=True)
+    model.to(args.device)
+    model.eval()
+    return tokenizer, model, image_processor
+
+
+def auto_slots(model, max_len):
+    """Chooses the number of concurrent sequences from the free GPU memory (4 to 12, 6 GB kept free).
+
+    :param model: model on the GPU
+    :param max_len: maximum sequence length
+    :return: number of slots
+    """
+    free, _ = torch.cuda.mem_get_info()
+    per_slot = max_len * model.config.num_hidden_layers * 2 * model.config.hidden_size * 2
+    return int(max(4, min(12, (free - 6e9) // per_slot)))
