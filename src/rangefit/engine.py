@@ -59,6 +59,8 @@ class LlavaEngine:
         max_len=2048,
         use_graph=True,
         device="cuda",
+        prefill_batch=4,
+        bucket=256,
     ):
         """Allocates the KV cache and the static decode buffers.
 
@@ -67,6 +69,8 @@ class LlavaEngine:
         :param num_slots: number of sequences decoded concurrently
         :param max_new_tokens: maximum number of generated tokens per sequence
         :param max_len: maximum total length (prompt + generation) of a sequence
+        :param prefill_batch: number of prompts prefilled together when slots are free
+        :param bucket: granularity of the KV length of the decode step (one CUDA graph per bucket)
         :param use_graph: capture the decode step in CUDA graphs
         :param device: CUDA device
         """
@@ -82,8 +86,10 @@ class LlavaEngine:
         self.max_len = max_len
         self.use_graph = use_graph
         self.device = torch.device(device)
-        self.bucket = 256
-        self.prefill_batch = 4
+        if prefill_batch < 1 or bucket < 1:
+            raise ValueError("prefill_batch and bucket must be positive")
+        self.bucket = bucket
+        self.prefill_batch = prefill_batch
         rotary = self.decoder.layers[0].self_attn.rotary_emb
         rotary(torch.zeros(1, dtype=torch.float16, device=self.device), seq_len=max_len)
         self.cos = rotary.cos_cached[0, 0, :max_len].to(self.device, torch.float16)
