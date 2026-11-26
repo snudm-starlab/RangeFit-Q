@@ -29,6 +29,7 @@ from torch import nn
 from rangefit.hadamard import OnlineHadamard
 from rangefit.qlinear import QuantLinear
 from rangefit.quantizer import ActQuantizer
+from rangefit.rotation import fuse_rmsnorm, random_hadamard_matrix, rotate_model
 
 LAYER_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
                  "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
@@ -140,3 +141,33 @@ def quant_linears(model):
     if isinstance(decoder.mm_projector, QuantLinear):
         found.append(("mm_projector", decoder.mm_projector))
     return found
+
+
+def apply_rotation(model, config, device="cuda"):
+    """Fuses the RMSNorm gains and the randomized Hadamard rotations into the fp16 weights.
+
+    R1 (hidden x hidden) uses seed rot_seed and R2 (head_dim x head_dim) uses seed rot_seed + 1.
+
+    :param model: LLaVA-LLaMA model (modified in place)
+    :param config: QuantConfig
+    :param device: device used for the float64 computations
+    """
+    fuse_rmsnorm(model)
+    hidden = model.config.hidden_size
+    head_dim = hidden // model.config.num_attention_heads
+    rot1 = random_hadamard_matrix(hidden, config.rot_seed, device)
+    rot2 = random_hadamard_matrix(head_dim, config.rot_seed + 1, device)
+    rotate_model(model, rot1, rot2, rotate_projector_input=config.quantize_projector, device=device)
+
+
+def quantize_weights(model, config, device="cuda"):
+    """Quantizes the weights of every QuantLinear with RTN (INT4 per output channel).
+
+    :param model: LLaVA-LLaMA model after `wrap_linears`
+    :param config: QuantConfig
+    :param device: device used for the computation
+    """
+    if config.w_bits >= 16:
+        return
+    for _, module in quant_linears(model):
+        module.quantize_weight(config.w_bits, device, config.weight_mse)
