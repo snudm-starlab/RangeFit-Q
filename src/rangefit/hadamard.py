@@ -120,3 +120,35 @@ def hadamard_matrix(size, dtype=torch.float64, device="cpu"):
     """
     left, right = _factor_matrices(size, str(device))
     return (torch.kron(left, right) / math.sqrt(size)).to(dtype)
+
+
+@functools.lru_cache(maxsize=None)
+def _scaled_factors(size, device_str, dtype):
+    """Returns (A^T / sqrt(K), B / sqrt(M)) in `dtype`, where H_n = kron(A, B) / sqrt(n)."""
+    paley_order, pow2 = hadamard_factor(size)
+    left, right = _factor_matrices(size, device_str)
+    left_t = (left.t() / math.sqrt(paley_order)).to(dtype).contiguous()
+    right = (right / math.sqrt(pow2)).to(dtype).contiguous()
+    return left_t, right
+
+
+def hadamard_transform(x, size=None):
+    """Computes x @ H_n along the last dimension without forming H_n.
+
+    Viewing the last dimension of x as a (K, M) matrix X, x @ kron(A, B) equals A^T X B.
+    The computation runs in x.dtype (use float32/float64 for offline weight transforms).
+
+    :param x: input tensor whose last dimension is `size`
+    :param size: transform size (defaults to x.shape[-1])
+    :return: tensor of the same shape as x
+    """
+    size = size or x.shape[-1]
+    paley_order, pow2 = hadamard_factor(size)
+    shape = x.shape
+    mat = x.reshape(*shape[:-1], paley_order, pow2)
+    left_t, right = _scaled_factors(size, str(x.device), x.dtype)
+    if pow2 > 1:
+        mat = mat @ right
+    if paley_order > 1:
+        mat = left_t @ mat
+    return mat.reshape(shape)
