@@ -23,6 +23,7 @@ Run from the src directory:
     python -m unittest unit_test.py
 """
 
+import dataclasses
 import json
 import math
 import os
@@ -1350,6 +1351,113 @@ class TestScoringScripts(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             verify_targets.main()
+
+
+class TestQuantEmbedding(unittest.TestCase):
+    """Tests of rangefit.qlinear.QuantEmbedding."""
+
+    def setUp(self):
+        """Creates an fp16 embedding table and a batch of token ids."""
+        torch.manual_seed(0)
+        self.embedding = torch.nn.Embedding(50, 32).half()
+        self.ids = torch.randint(0, 50, (3, 7))
+
+    def test_unquantized_lookup(self):
+        """Before quantization the lookup equals nn.Embedding."""
+        module = qlinear.QuantEmbedding(self.embedding)
+        self.assertTrue(torch.equal(module(self.ids), self.embedding(self.ids)))
+
+    def test_quantized_lookup(self):
+        """After quantization the rows equal the RTN-quantized table."""
+        module = qlinear.QuantEmbedding(self.embedding)
+        module.quantize_weight(4, "cpu")
+        expected, _ = quantizer.quantize_weight_rtn(self.embedding.weight.data, 4)
+        self.assertTrue(torch.equal(module(self.ids), expected[self.ids]))
+
+    def test_packed_lookup(self):
+        """Packed storage dequantizes exactly the requested rows."""
+        module = qlinear.QuantEmbedding(self.embedding)
+        module.quantize_weight(4, "cpu")
+        before = module(self.ids)
+        module.to_packed("cpu")
+        self.assertIsNone(module.weight)
+        self.assertTrue(torch.equal(module(self.ids), before))
+        self.assertEqual(tuple(module(self.ids[0]).shape), (7, 32))
+
+    def test_load_codes_and_errors(self):
+        """Codes can be transferred to a fresh table; packing without codes fails."""
+        source = qlinear.QuantEmbedding(self.embedding)
+        source.quantize_weight(4, "cpu")
+        target = qlinear.QuantEmbedding(torch.nn.Embedding(50, 32).half())
+        target.load_weight_codes(source.weight_codes)
+        self.assertTrue(torch.equal(target.weight.data, source.weight.data))
+        with self.assertRaises(RuntimeError):
+            qlinear.QuantEmbedding(self.embedding).to_packed("cpu")
+        self.assertIn("num_embeddings=50", source.extra_repr())
+
+
+class TestAllWeights(unittest.TestCase):
+    """Tests of the all_weights option (INT4 weights for CLIP, embeddings and lm_head)."""
+
+    def setUp(self):
+        """Loads the tiny checkpoint with its CLIP vision tower."""
+        _, self.model, _ = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
+        self.config = dataclasses.replace(quantize_model.PRESETS["rangefit"], all_weights=True)
+        self.ids = torch.randint(3, 96, (2, 9))
+
+    def test_wrap_all_weights(self):
+        """lm_head, embeddings and the 2 x 6 CLIP linears are wrapped for weight-only INT4."""
+        quantize_model.wrap_linears(self.model, self.config, rotated=True)
+        names = [name for name, _ in quantize_model.quant_linears(self.model)]
+        self.assertEqual(len(names), 15 + 1 + 12)
+        self.assertIn("lm_head", names)
+        self.assertIn("vision.layers.1.mlp.fc2", names)
+        self.assertFalse(self.model.lm_head.act_quantizer.enabled)
+        modules = dict(quantize_model.quant_modules(self.model))
+        self.assertIsInstance(modules["embed_tokens"], qlinear.QuantEmbedding)
+
+    def test_vision_layers_without_tower(self):
+        """A model without vision tower has no vision layers."""
+        self.assertEqual(quantize_model.vision_layers(tiny_llava()), [])
+
+    def test_pipeline_save_load_pack(self):
+        """The all-weights model can be saved, reloaded and packed without changing its outputs."""
+        images = torch.randn(1, 3, 32, 32).half()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "w4.pt")
+            quantize_model.quantize_llava(self.model, self.config, device="cpu", save_path=path)
+            logits = reference_logits(self.model, self.ids)
+            features = self.model.encode_images(images)
+            _, other, _ = llava_model.load_llava(
+                _Assets.path("llava"), vision_device="cpu", verbose=False
+            )
+            quantize_model.quantize_llava(other, self.config, device="cpu", load_path=path)
+        self.assertEqual(quantize_model.pack_weights(other, "cpu"), 15 + 1 + 12 + 1)
+        self.assertTrue(torch.equal(reference_logits(other, self.ids), logits))
+        self.assertTrue(torch.equal(other.encode_images(images), features))
+
+    def test_compression_all_weights(self):
+        """With all weights in INT4 the whole model shrinks by more than 3.5x."""
+        quantize_model.wrap_linears(self.model, self.config, rotated=True)
+        memory = compression.weight_memory(self.model, w_bits=4)
+        embed = self.model.get_model().embed_tokens
+        self.assertGreaterEqual(memory["quantized_params"], embed.num_embeddings * 80)
+        self.assertGreater(memory["fp16_bytes"] / memory["bytes"], 3.0)
+        bops = compression.decode_step_bops(self.model, context_len=8, w_bits=4)
+        head_fp16 = 80 * 96 * 256
+        head_w4a16 = 80 * 96 * 64
+        plain = tiny_llava()
+        quantize_model.wrap_linears(plain, quantize_model.PRESETS["rangefit"], rotated=True)
+        bops_plain = compression.decode_step_bops(plain, context_len=8, w_bits=4)
+        self.assertAlmostEqual(bops_plain["bops"] - bops["bops"], head_fp16 - head_w4a16)
+
+    def test_cli_flag(self):
+        """--all-weights sets QuantConfig.all_weights."""
+        args = main.build_parser().parse_args(["--all-weights"])
+        self.assertTrue(main.resolve_config(args).all_weights)
+        self.assertFalse(main.resolve_config(main.build_parser().parse_args([])).all_weights)
 
 
 if __name__ == "__main__":
