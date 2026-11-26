@@ -1,0 +1,4 @@
+# tools used to develop and check the code (not needed to run it)
+-r requirements.txt
+black==24.10.0
+pylint==4.1.4
