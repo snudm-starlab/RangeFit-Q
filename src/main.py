@@ -198,8 +198,9 @@ def main():
                                       args.image_dir or os.path.join(args.data_dir, "images"), args.split)
     start = time.time()
     generate(args, model, tokenizer, samples, args.method)
-    print(f"[run] generation done in {time.time() - start:.0f}s, "
-          f"peak GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB", flush=True)
+    print(f"[run] generation done in {time.time() - start:.0f}s", flush=True)
+    if torch.cuda.is_available():
+        print(f"[run] peak GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB", flush=True)
     wanted = set(ids)
     records = [r for r in read_records(args.out) if str(r["question_id"]) in wanted]
     print("[score]", args.out, scienceqa.format_scores(scienceqa.score_predictions(records, problems)), flush=True)
