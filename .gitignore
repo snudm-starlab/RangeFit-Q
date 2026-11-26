@@ -218,3 +218,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# RangeFit-Q: checkpoints, quantized weights, data and results
+*.pt
+*.pth
+*.safetensors
+checkpoints/
+results/
+logs/
+data/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
