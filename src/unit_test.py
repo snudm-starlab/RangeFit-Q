@@ -27,7 +27,7 @@ import unittest
 
 import torch
 
-from rangefit import hadamard
+from rangefit import hadamard, quantizer
 
 
 class TestHadamard(unittest.TestCase):
@@ -127,6 +127,189 @@ class TestHadamard(unittest.TestCase):
         x[0, 7] = 100.0
         y = hadamard.hadamard_transform(x)
         self.assertTrue(torch.allclose(y.abs(), torch.full_like(y, 100.0 / math.sqrt(128))))
+
+
+class TestWeightQuantizer(unittest.TestCase):
+    """Tests of the weight quantizer and the 4-bit packing in rangefit.quantizer."""
+
+    def setUp(self):
+        """Creates a random fp16 weight."""
+        torch.manual_seed(0)
+        self.weight = torch.randn(32, 64).half()
+
+    def test_qparams_scale(self):
+        """Without clipping the scale maps the row maximum to the largest code 7."""
+        scale, qmin, qmax = quantizer.weight_qparams(self.weight.float(), 4)
+        self.assertEqual((qmin, qmax), (-8, 7))
+        self.assertTrue(torch.allclose(scale[:, 0] * 7, self.weight.float().abs().amax(dim=1)))
+
+    def test_fake_quantize_on_grid(self):
+        """Fake-quantized values are integer multiples of the scale within [-8, 7]."""
+        weight = self.weight.float()
+        scale, qmin, qmax = quantizer.weight_qparams(weight, 4)
+        codes = quantizer.fake_quantize_weight(weight, scale, qmin, qmax) / scale
+        self.assertTrue(torch.allclose(codes, codes.round(), atol=1e-4))
+        self.assertGreaterEqual(codes.min().item(), -8 - 1e-4)
+        self.assertLessEqual(codes.max().item(), 7 + 1e-4)
+
+    def test_rtn_levels(self):
+        """RTN uses at most 16 distinct levels per row and keeps the dtype."""
+        dequant, info = quantizer.quantize_weight_rtn(self.weight, 4)
+        self.assertEqual(dequant.dtype, torch.float16)
+        for row in info["codes"]:
+            self.assertLessEqual(len(torch.unique(row)), 16)
+        self.assertTrue(torch.equal(info["codes"], info["codes"].round()))
+
+    def test_rtn_error_small(self):
+        """The relative error of 4-bit RTN on a Gaussian weight is around 10 percent."""
+        dequant, _ = quantizer.quantize_weight_rtn(self.weight, 4)
+        rel = (dequant.float() - self.weight.float()).norm() / self.weight.float().norm()
+        self.assertLess(rel.item(), 0.15)
+
+    def test_mse_search_not_worse(self):
+        """The clipping search never increases the L_2.4 error of a row."""
+        weight = self.weight.float()
+        plain, _ = quantizer.quantize_weight_rtn(weight, 4, mse=False)
+        searched, _ = quantizer.quantize_weight_rtn(weight, 4, mse=True)
+        err_plain = (plain - weight).abs().pow(2.4).sum(dim=1)
+        err_searched = (searched - weight).abs().pow(2.4).sum(dim=1)
+        self.assertTrue(bool((err_searched <= err_plain + 1e-6).all()))
+
+    def test_mse_search_clips_outlier_row(self):
+        """A row with one large outlier gets a clipping ratio below one."""
+        weight = torch.randn(1, 256)
+        weight[0, 0] = 30.0
+        scale, _, _ = quantizer.search_weight_scale(weight, 4)
+        self.assertLess(scale.item() * 7, 30.0)
+
+    def test_pack_roundtrip(self):
+        """unpack_int4(pack_int4(codes)) reproduces the dequantized RTN weight exactly."""
+        dequant, info = quantizer.quantize_weight_rtn(self.weight, 4)
+        packed = quantizer.pack_int4(info["codes"])
+        self.assertEqual(packed.dtype, torch.uint8)
+        self.assertEqual(tuple(packed.shape), (32, 32))
+        self.assertTrue(torch.equal(quantizer.unpack_int4(packed, info["scale"]), dequant))
+
+    def test_pack_layout(self):
+        """The even column goes to the low nibble and the odd column to the high nibble."""
+        codes = torch.tensor([[-8.0, 7.0, 0.0, -1.0]])
+        packed = quantizer.pack_int4(codes)
+        self.assertEqual(packed.tolist(), [[0 | (15 << 4), 8 | (7 << 4)]])
+
+    def test_pack_rejects_invalid(self):
+        """Packing rejects odd column counts and out-of-range codes."""
+        with self.assertRaises(ValueError):
+            quantizer.pack_int4(torch.zeros(2, 3))
+        with self.assertRaises(ValueError):
+            quantizer.pack_int4(torch.full((2, 2), 8.0))
+
+
+class TestActivationQuantizer(unittest.TestCase):
+    """Tests of the per-token activation quantizers in rangefit.quantizer."""
+
+    def setUp(self):
+        """Creates Gaussian activations with one outlier token channel."""
+        torch.manual_seed(0)
+        self.x = torch.randn(6, 512)
+        self.x[2, 5] = 12.0
+
+    def test_token_range_max(self):
+        """The max-based range is clip * max|x| per token."""
+        rng = quantizer.token_range(self.x, 0.9, use_rms=False)
+        self.assertTrue(torch.allclose(rng[:, 0], 0.9 * self.x.abs().amax(dim=1)))
+
+    def test_token_range_rms(self):
+        """The RangeFit range is min(alpha * RMS, max|x|) per token."""
+        rng = quantizer.token_range(self.x, 2.6, use_rms=True)
+        rms = self.x.pow(2).mean(dim=1).sqrt()
+        expected = torch.minimum(2.6 * rms, self.x.abs().amax(dim=1))
+        self.assertTrue(torch.allclose(rng[:, 0], expected))
+
+    def test_token_range_rms_capped(self):
+        """For a token with few non-zero entries the RangeFit range is capped at the maximum."""
+        x = torch.zeros(1, 4)
+        x[0, 0] = 1.0
+        self.assertAlmostEqual(quantizer.token_range(x, 2.6, use_rms=True).item(), 1.0)
+
+    def test_integer_grid_levels(self):
+        """The default grid produces integer multiples of the token scale in [-8, 7]."""
+        out = quantizer.fake_quantize_activation(self.x, 4, 1.0)
+        scale = self.x.abs().amax(dim=1, keepdim=True) / 7
+        codes = out / scale
+        self.assertTrue(torch.allclose(codes, codes.round(), atol=1e-4))
+        self.assertLessEqual(codes.abs().max().item(), 8 + 1e-4)
+
+    def test_midrise_levels(self):
+        """The midrise grid produces the 16 half-integer levels (k + 0.5) * s with the top level at a_t."""
+        out = quantizer.fake_quantize_activation(self.x, 4, 2.6, use_rms=True, midrise=True)
+        rng = quantizer.token_range(self.x, 2.6, use_rms=True)
+        half_codes = out / (rng / 7.5) - 0.5
+        self.assertTrue(torch.allclose(half_codes, half_codes.round(), atol=1e-3))
+        self.assertGreaterEqual(half_codes.min().item(), -8 - 1e-3)
+        self.assertLessEqual(half_codes.max().item(), 7 + 1e-3)
+        self.assertTrue(torch.allclose(out.abs().amax(dim=1), rng[:, 0], rtol=1e-5))
+        self.assertTrue(bool((out != 0).all()))
+
+    def test_rangefit_lower_error_on_gaussian(self):
+        """On Gaussian tokens the RangeFit range has a lower error than the QuaRot range (max * 0.9)."""
+        x = torch.randn(256, 5120)
+        err_max = (quantizer.fake_quantize_activation(x, 4, 0.9) - x).pow(2).mean()
+        err_fit = (quantizer.fake_quantize_activation(x, 4, 2.6, use_rms=True, midrise=True) - x).pow(2).mean()
+        self.assertLess(err_fit.item(), 0.7 * err_max.item())
+
+    def test_dtype_and_shape_preserved(self):
+        """Fake quantization keeps the shape and dtype of the input."""
+        x = torch.randn(2, 3, 64).half()
+        out = quantizer.fake_quantize_activation(x, 4, 2.6, use_rms=True, midrise=True)
+        self.assertEqual(out.shape, x.shape)
+        self.assertEqual(out.dtype, torch.float16)
+
+    def test_zero_token(self):
+        """An all-zero token stays finite."""
+        out = quantizer.fake_quantize_activation(torch.zeros(2, 16), 4, 2.6, use_rms=True, midrise=True)
+        self.assertTrue(bool(torch.isfinite(out).all()))
+
+    def test_more_bits_less_error(self):
+        """Eight bits give a much smaller error than four bits."""
+        err4 = (quantizer.fake_quantize_activation(self.x, 4, 1.0) - self.x).pow(2).mean()
+        err8 = (quantizer.fake_quantize_activation(self.x, 8, 1.0) - self.x).pow(2).mean()
+        self.assertLess(err8.item(), err4.item() / 100)
+
+    def test_module_disabled_identity(self):
+        """ActQuantizer with 16 bits returns its input unchanged."""
+        module = quantizer.ActQuantizer(16)
+        self.assertFalse(module.enabled)
+        self.assertIs(module(self.x), self.x)
+
+    def test_module_matches_function(self):
+        """ActQuantizer on CPU equals the reference function."""
+        module = quantizer.ActQuantizer(4, 2.6, use_rms=True, midrise=True)
+        expected = quantizer.fake_quantize_activation(self.x, 4, 2.6, True, True)
+        self.assertTrue(torch.equal(module(self.x), expected))
+        self.assertIn("rms=True", module.extra_repr())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    def test_triton_matches_torch(self):
+        """The Triton kernel matches the PyTorch reference for every range/grid combination."""
+        from rangefit.triton_kernels import fake_quantize_activation_triton  # pylint: disable=import-outside-toplevel
+        x = (torch.randn(37, 5120) * 3).half().cuda()
+        for clip, use_rms, midrise in ((0.9, False, False), (2.6, True, True), (2.6, True, False), (1.0, False, True)):
+            ref = quantizer.fake_quantize_activation(x, 4, clip, use_rms, midrise).float()
+            out = fake_quantize_activation_triton(x, 4, clip, use_rms, midrise).float()
+            scale = x.float().abs().amax(dim=1, keepdim=True) / 7
+            mismatch = ((out - ref).abs() > 1e-3 * scale + 1e-3).float().mean().item()
+            self.assertLess(mismatch, 1e-3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
+    def test_triton_dequant_matches_torch(self):
+        """The Triton INT4 dequantization kernel matches unpack_int4 exactly."""
+        from rangefit.triton_kernels import dequantize_int4_triton  # pylint: disable=import-outside-toplevel
+        weight = torch.randn(48, 2048).half()
+        dequant, info = quantizer.quantize_weight_rtn(weight, 4)
+        packed = quantizer.pack_int4(info["codes"]).cuda()
+        out = torch.empty(48, 2048, dtype=torch.float16, device="cuda")
+        dequantize_int4_triton(packed, info["scale"].float().reshape(-1).cuda(), out)
+        self.assertTrue(torch.equal(out.cpu(), dequant))
 
 
 if __name__ == "__main__":
