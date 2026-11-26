@@ -19,8 +19,9 @@ rangefit/quantize_model.py
     - W4A4 quantization pipeline for LLaVA: rotation, QuantLinear wrapping, INT4 weights, save/load
 
 Quantized: every linear layer of the LLM decoder (q/k/v/o/gate/up/down) and the multimodal projector
-(weights INT4 per output channel, activations INT4 per token).  Kept in fp16: the CLIP vision tower,
-the token embeddings, the lm_head, the RMSNorms and the KV cache.
+(weights INT4 per output channel, activations INT4 per token).  Kept in fp16 by default: the CLIP
+vision tower, the token embeddings, the lm_head, the RMSNorms and the KV cache (with
+QuantConfig.all_weights the weights of the vision tower, the embeddings and the lm_head are INT4 too).
 """
 
 import gc
@@ -31,7 +32,7 @@ import torch
 from torch import nn
 
 from rangefit.hadamard import OnlineHadamard
-from rangefit.qlinear import QuantLinear
+from rangefit.qlinear import QuantEmbedding, QuantLinear
 from rangefit.quantizer import ActQuantizer
 from rangefit.rotation import fuse_rmsnorm, random_hadamard_matrix, rotate_model
 
@@ -44,6 +45,14 @@ LAYER_LINEARS = (
     "mlp.up_proj",
     "mlp.down_proj",
 )
+VISION_LINEARS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "mlp.fc1",
+    "mlp.fc2",
+)
 SHARED_INPUT_GROUPS = (
     ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
     ("mlp.gate_proj", "mlp.up_proj"),
@@ -55,7 +64,9 @@ class QuantConfig:
     """Settings of the W4A4 quantization.
 
     act_clip is the clipping ratio of the max-based range (act_rms False) or the RMS multiplier
-    alpha of the RangeFit range (act_rms True).
+    alpha of the RangeFit range (act_rms True).  With all_weights, the CLIP vision tower, the
+    token embeddings and the lm_head are also stored with INT4 weights (weight-only quantization,
+    their activations stay in fp16), so that every large weight matrix of the model is 4-bit.
     """
 
     w_bits: int = 4
@@ -67,6 +78,7 @@ class QuantConfig:
     rotate: bool = True
     rot_seed: int = 0
     quantize_projector: bool = True
+    all_weights: bool = False
 
 
 PRESETS = {
@@ -141,11 +153,37 @@ def wrap_linears(model, config, rotated):
             raise NotImplementedError("only the linear projector of LLaVA-v1 is supported")
         pre = OnlineHadamard(projector.in_features, "full") if rotated else None
         decoder.mm_projector = QuantLinear(projector, make_act_quantizer(config), pre)
+    if config.all_weights:
+        wrap_remaining_weights(model)
+
+
+def vision_layers(model):
+    """Returns the encoder layers of the CLIP vision tower (empty if no vision tower is attached).
+
+    :param model: LLaVA-LLaMA model
+    :return: list of CLIP encoder layers
+    """
+    tower = model.get_model().vision_tower
+    if tower is None:
+        return []
+    return list(tower.vision_tower.vision_model.encoder.layers)
+
+
+def wrap_remaining_weights(model):
+    """Wraps the lm_head, the token embeddings and the CLIP linears for weight-only INT4 storage.
+
+    :param model: LLaVA-LLaMA model (modified in place)
+    """
+    decoder = model.get_model()
+    model.lm_head = QuantLinear(model.lm_head, ActQuantizer(16))
+    decoder.embed_tokens = QuantEmbedding(decoder.embed_tokens)
+    for layer in vision_layers(model):
+        for name in VISION_LINEARS:
+            set_submodule(layer, name, QuantLinear(get_submodule(layer, name), ActQuantizer(16)))
 
 
 def quant_linears(model):
-    """Lists the QuantLinear modules of the model in a fixed order (layers first, then the
-    projector).
+    """Lists the QuantLinear modules in a fixed order: decoder layers, projector, lm_head, CLIP.
 
     :param model: LLaVA-LLaMA model
     :return: list of (name, QuantLinear)
@@ -159,6 +197,25 @@ def quant_linears(model):
                 found.append((f"layers.{index}.{name}", module))
     if isinstance(decoder.mm_projector, QuantLinear):
         found.append(("mm_projector", decoder.mm_projector))
+    if isinstance(model.lm_head, QuantLinear):
+        found.append(("lm_head", model.lm_head))
+    for index, layer in enumerate(vision_layers(model)):
+        for name in VISION_LINEARS:
+            module = get_submodule(layer, name)
+            if isinstance(module, QuantLinear):
+                found.append((f"vision.layers.{index}.{name}", module))
+    return found
+
+
+def quant_modules(model):
+    """Lists every module with INT4 weights: the QuantLinear modules and the QuantEmbedding table.
+
+    :param model: LLaVA-LLaMA model
+    :return: list of (name, module)
+    """
+    found = quant_linears(model)
+    if isinstance(model.get_model().embed_tokens, QuantEmbedding):
+        found.append(("embed_tokens", model.get_model().embed_tokens))
     return found
 
 
@@ -188,7 +245,7 @@ def quantize_weights(model, config, device="cuda"):
     """
     if config.w_bits >= 16:
         return
-    for _, module in quant_linears(model):
+    for _, module in quant_modules(model):
         module.quantize_weight(config.w_bits, device, config.weight_mse)
 
 
@@ -203,7 +260,7 @@ def save_quantized(model, config, path):
     :param path: output file
     """
     state = {"config": asdict(config), "linears": {}}
-    for name, module in quant_linears(model):
+    for name, module in quant_modules(model):
         if module.weight_codes is None:
             raise RuntimeError(f"{name} has no INT4 weight codes")
         state["linears"][name] = module.weight_codes
@@ -220,7 +277,7 @@ def load_quantized(model, path):
     :return: the QuantConfig stored in the file
     """
     state = torch.load(path, map_location="cpu")
-    for name, module in quant_linears(model):
+    for name, module in quant_modules(model):
         module.load_weight_codes(state["linears"][name])
     return QuantConfig(**state["config"])
 
@@ -233,7 +290,7 @@ def pack_weights(model, device="cuda"):
     :return: number of packed layers
     """
     count = 0
-    for _, module in quant_linears(model):
+    for _, module in quant_modules(model):
         if module.weight_codes is not None:
             module.to_packed(device)
             count += 1
