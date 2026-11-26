@@ -23,10 +23,14 @@ Example:
 """
 import argparse
 import dataclasses
+import gc
+import json
+import os
 import time
 
 import torch
 
+from rangefit.engine import LlavaEngine
 from rangefit.llava_model import load_llava
 
 from rangefit.quantize_model import PRESETS, pack_weights, quantize_llava
@@ -116,3 +120,56 @@ def auto_slots(model, max_len):
     free, _ = torch.cuda.mem_get_info()
     per_slot = max_len * model.config.num_hidden_layers * 2 * model.config.hidden_size * 2
     return int(max(4, min(12, (free - 6e9) // per_slot)))
+
+
+def read_records(path):
+    """Reads a jsonl file of generated responses (missing file = no records).
+
+    :param path: jsonl path
+    :return: list of dicts
+    """
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as file:
+        return [json.loads(line) for line in file if line.strip()]
+
+
+def generate(args, model, tokenizer, samples, method):
+    """Generates the responses of `samples`, appending them to args.out (resumable).
+
+    On CUDA out-of-memory errors the number of slots is halved (the GPU may be shared) and the
+    unfinished questions are retried.
+
+    :param args: parsed arguments
+    :param model: model on the GPU
+    :param tokenizer: tokenizer
+    :param samples: list of samples from `build_samples`
+    :param method: method name written into every record
+    """
+    prompts = {s["id"]: s["prompt"] for s in samples}
+    slots = args.slots or auto_slots(model, args.max_len)
+    print(f"[run] {len(samples)} questions to go with {slots} slots", flush=True)
+    remaining = samples
+    with open(args.out, "a", encoding="utf-8") as out_file:
+        def write(sample_id, text):
+            record = {"question_id": sample_id, "prompt": prompts[sample_id], "text": text, "method": method}
+            out_file.write(json.dumps(record) + "\n")
+            out_file.flush()
+
+        while remaining:
+            try:
+                engine = LlavaEngine(model, tokenizer, num_slots=slots, max_new_tokens=args.max_new_tokens,
+                                     max_len=args.max_len, use_graph=not args.no_graph, device=args.device)
+                engine.run(remaining, callback=write)
+                remaining = []
+            except torch.OutOfMemoryError:
+                engine = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                done = {str(r["question_id"]) for r in read_records(args.out)}
+                remaining = [s for s in remaining if s["id"] not in done]
+                if slots <= 2:
+                    print("[run] out of memory even with 2 slots; waiting 120s", flush=True)
+                    time.sleep(120)
+                slots = max(2, slots // 2)
+                print(f"[run] out of memory -> retrying {len(remaining)} questions with {slots} slots", flush=True)
