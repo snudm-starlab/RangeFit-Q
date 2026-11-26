@@ -112,3 +112,63 @@ def _rotate_rows(weight, rotation, device, block):
 def _full_hadamard(weight):
     """Right-multiplies the rows of `weight` by the Hadamard matrix of their length."""
     return hadamard_transform(weight, weight.shape[1])
+
+
+def _rotate_attention(attn, rot1, rot2, num_heads, device):
+    """Fuses R1 (residual), R2 (per head) and the online per-head Hadamard into one attention block."""
+    hidden = rot1.shape[0]
+    head_dim = hidden // num_heads
+    for linear in (attn.q_proj, attn.k_proj):
+        _transform_weight(linear, device, right=rot1)
+    # v_proj: residual rotation on the input side, R2^T per head on the output side
+    weight = attn.v_proj.weight.data.to(device).double() @ rot1
+    if rot2 is not None:
+        weight = (rot2.t() @ weight.view(-1, head_dim, hidden)).reshape(-1, hidden)
+    attn.v_proj.weight.data = weight.to(torch.float16).to(attn.v_proj.weight.device)
+    # o_proj: R2 per head, then the Hadamard over heads that is applied online, then R1^T
+    weight = attn.o_proj.weight.data.to(device).double()
+    if rot2 is not None:
+        weight = (weight.view(hidden, num_heads, head_dim) @ rot2).reshape(hidden, hidden)
+    weight = weight.view(hidden, num_heads, head_dim).transpose(1, 2)
+    weight = hadamard_transform(weight, num_heads).transpose(1, 2).reshape(hidden, hidden)
+    weight = rot1.t() @ weight
+    attn.o_proj.weight.data = weight.to(torch.float16).to(attn.o_proj.weight.device)
+
+
+def _rotate_mlp(mlp, rot1, device):
+    """Fuses R1 and the online Hadamard of down_proj into one MLP block."""
+    for linear in (mlp.gate_proj, mlp.up_proj):
+        _transform_weight(linear, device, right=rot1)
+    weight = mlp.down_proj.weight.data.to(device).double()
+    weight = rot1.t() @ hadamard_transform(weight, weight.shape[1])
+    mlp.down_proj.weight.data = weight.to(torch.float16).to(mlp.down_proj.weight.device)
+
+
+@torch.no_grad()
+def rotate_model(model, rot1, rot2=None, rotate_projector_input=True, device="cuda"):
+    """Fuses the residual rotation R1, the per-head rotation R2 and the online Hadamards into the weights.
+
+    `fuse_rmsnorm` must be called first.  Weights are processed one layer at a time in float64 on `device`
+    and written back in fp16 to their original device.
+
+    :param model: LLaVA-LLaMA model (modified in place)
+    :param rot1: (hidden, hidden) float64 orthogonal matrix
+    :param rot2: (head_dim, head_dim) float64 orthogonal matrix or None
+    :param rotate_projector_input: fuse the online Hadamard of the projector input (set it when the
+        projector is quantized, because the quantized projector applies the matching online Hadamard)
+    :param device: device used for the computation
+    """
+    decoder = model.get_model()
+    num_heads = model.config.num_attention_heads
+    rot1 = rot1.to(device)
+    rot2 = rot2.to(device) if rot2 is not None else None
+    _rotate_rows(decoder.embed_tokens.weight.data, rot1, device, 4096)
+    projector = decoder.mm_projector
+    linears = [m for m in projector.modules() if isinstance(m, torch.nn.Linear)]
+    _transform_weight(linears[-1], device, left=rot1.t(), bias_right=rot1)
+    if rotate_projector_input:
+        _transform_weight(linears[0], device, right=_full_hadamard)
+    for layer in decoder.layers:
+        _rotate_attention(layer.self_attn, rot1, rot2, num_heads, device)
+        _rotate_mlp(layer.mlp, rot1, device)
+    _rotate_rows(model.lm_head.weight.data, rot1, device, 8192)
