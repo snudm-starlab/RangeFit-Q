@@ -47,7 +47,9 @@ def main():
     """Entry point: prints the ScienceQA accuracy of the merged responses."""
     parser = argparse.ArgumentParser(description="Score ScienceQA responses")
     parser.add_argument("files", nargs="+", help="jsonl files written by main.py")
-    parser.add_argument("--data-dir", default="../data/scienceqa", help="directory with problems.json")
+    parser.add_argument(
+        "--data-dir", default="../data/scienceqa", help="directory with problems.json"
+    )
     parser.add_argument("--expect", type=int, default=0, help="warn if fewer questions are found")
     args = parser.parse_args()
     records = merge_records(args.files)

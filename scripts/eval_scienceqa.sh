@@ -2,7 +2,8 @@
 # Quantizes LLaVA-v1.3-13B (ScienceQA) with METHOD and evaluates it on the ScienceQA test split.
 # Usage: bash scripts/eval_scienceqa.sh METHOD GPU [NUM_CHUNKS CHUNK_IDX]
 #   METHOD: fp16 | quarot | rangefit
-#   With NUM_CHUNKS > 1 the test split is divided into chunks (e.g. one per GPU); merge the results with
+#   With NUM_CHUNKS > 1 the test split is divided into chunks (e.g. one per GPU);
+#   merge the results with
 #   python src/score_results.py results/METHOD_test.c*.jsonl
 set -e
 cd "$(dirname "$0")/../src"
