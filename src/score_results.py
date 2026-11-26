@@ -21,6 +21,7 @@ score_results.py
 Example:
     python score_results.py ../results/rangefit_test.c0.jsonl ../results/rangefit_test.c1.jsonl
 """
+
 import argparse
 import json
 
