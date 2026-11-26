@@ -26,16 +26,16 @@ multiply-accumulate between a b_w-bit weight and a b_a-bit activation costs b_w 
 
 from torch import nn
 
-from rangefit.qlinear import QuantLinear
+from rangefit.qlinear import QuantEmbedding, QuantLinear
 
 FP_BITS = 16
 SCALE_BITS = 32
 
 
 def _quant_bits(module, w_bits=None):
-    """Returns (weight bits, activation bits) of a QuantLinear (16 when not quantized).
+    """Returns (weight bits, activation bits) of a QuantLinear or QuantEmbedding (16 = fp16).
 
-    :param module: QuantLinear
+    :param module: QuantLinear or QuantEmbedding
     :param w_bits: weight bits to assume (None = 4 if the layer holds INT4 codes, else 16)
     :return: tuple (weight bits, activation bits)
     """
@@ -43,9 +43,16 @@ def _quant_bits(module, w_bits=None):
         w_bits = (
             4 if (module.weight_codes is not None or module.packed_weight is not None) else FP_BITS
         )
-    act = module.act_quantizer
+    act = getattr(module, "act_quantizer", None)
     a_bits = act.bits if getattr(act, "enabled", False) else FP_BITS
     return w_bits, a_bits
+
+
+def _weight_shape(module):
+    """Returns (number of weights, number of rows) of a QuantLinear or QuantEmbedding."""
+    if isinstance(module, QuantEmbedding):
+        return module.num_embeddings * module.embedding_dim, module.num_embeddings
+    return module.in_features * module.out_features, module.out_features
 
 
 def weight_memory(model, w_bits=None):
@@ -60,17 +67,17 @@ def weight_memory(model, w_bits=None):
     quant_bytes = quant_fp16_bytes = other_bytes = 0.0
     seen = set()
     for module in model.modules():
-        if isinstance(module, QuantLinear):
+        if isinstance(module, (QuantLinear, QuantEmbedding)):
             layer_w_bits, _ = _quant_bits(module, w_bits)
-            count = module.in_features * module.out_features
+            count, rows = _weight_shape(module)
             params += count
             layer_bytes = count * layer_w_bits / 8
             if layer_w_bits < FP_BITS:
                 quantized += count
-                layer_bytes += module.out_features * SCALE_BITS / 8
+                layer_bytes += rows * SCALE_BITS / 8
             quant_bytes += layer_bytes
             quant_fp16_bytes += count * FP_BITS / 8
-            if module.bias is not None:
+            if getattr(module, "bias", None) is not None:
                 params += module.bias.numel()
                 other_bytes += module.bias.numel() * FP_BITS / 8
             seen.update(id(p) for p in module.parameters())
@@ -103,20 +110,19 @@ def decode_step_bops(model, context_len, w_bits=None):
     :return: dict with "fp16_bops", "bops" and "ratio" (= fp16_bops / bops)
     """
     decoder = model.get_model()
+    linears = [m for layer in decoder.layers for m in layer.modules() if isinstance(m, nn.Linear)]
+    linears += [m for layer in decoder.layers for m in layer.modules() if isinstance(m, QuantLinear)]
+    linears.append(model.lm_head)
     fp16 = quant = 0.0
-    for layer in decoder.layers:
-        for module in layer.modules():
-            if isinstance(module, QuantLinear):
-                layer_w_bits, a_bits = _quant_bits(module, w_bits)
-                macs = module.in_features * module.out_features
-                fp16 += macs * FP_BITS * FP_BITS
-                quant += macs * layer_w_bits * a_bits
-            elif isinstance(module, nn.Linear):
-                macs = module.in_features * module.out_features
-                fp16 += macs * FP_BITS * FP_BITS
-                quant += macs * FP_BITS * FP_BITS
+    for module in linears:
+        macs = module.in_features * module.out_features
+        fp16 += macs * FP_BITS * FP_BITS
+        if isinstance(module, QuantLinear):
+            layer_w_bits, a_bits = _quant_bits(module, w_bits)
+            quant += macs * layer_w_bits * a_bits
+        else:
+            quant += macs * FP_BITS * FP_BITS
     attention = len(decoder.layers) * 2 * context_len * model.config.hidden_size * FP_BITS * FP_BITS
-    head = model.lm_head.in_features * model.lm_head.out_features * FP_BITS * FP_BITS
-    fp16 += attention + head
-    quant += attention + head
+    fp16 += attention
+    quant += attention
     return {"fp16_bops": fp16, "bops": quant, "ratio": fp16 / quant}
