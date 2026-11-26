@@ -30,7 +30,7 @@ import unittest
 
 import torch
 
-from rangefit import hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation
+from rangefit import hadamard, llava_model, prompting, qlinear, quantize_model, quantizer, rotation, scienceqa
 
 
 class TestHadamard(unittest.TestCase):
@@ -784,6 +784,88 @@ class TestPrompting(unittest.TestCase):
         ids = prompting.tokenize_with_image(prompt, tokenizer)
         self.assertEqual(ids[0].item(), tokenizer.bos_token_id)
         self.assertEqual(int((ids == prompting.IMAGE_TOKEN_INDEX).sum()), 1)
+
+
+class TestScienceQA(unittest.TestCase):
+    """Tests of rangefit.scienceqa."""
+
+    problem = {"question": "Which word is a noun?", "hint": "Read the  sentence.", "choices": ["run", "pan"],
+               "answer": 1, "image": None, "subject": "language science", "grade": "grade3"}
+
+    def test_format_question_text_only(self):
+        """The QCM message lists question, context and options (double spaces collapsed)."""
+        text = scienceqa.format_question(self.problem)
+        self.assertEqual(text, "Which word is a noun?\nContext: Read the sentence.\nOptions: (A) run (B) pan")
+
+    def test_format_question_with_image_and_no_hint(self):
+        """Problems without a hint get the context N/A; image problems end with the placeholder."""
+        problem = dict(self.problem, hint="", image="image.png")
+        text = scienceqa.format_question(problem)
+        self.assertIn("Context: N/A", text)
+        self.assertTrue(text.endswith("\n<image>"))
+
+    def test_format_question_removes_question_prefix(self):
+        """Every 'Question: ' prefix is removed (as in the LLaVA conversion script)."""
+        problem = dict(self.problem, question="Question: Which one?")
+        self.assertTrue(scienceqa.format_question(problem).startswith("Which one?"))
+
+    def test_load_problems_and_splits(self):
+        """problems.json and pid_splits.json are read in the official order."""
+        data_dir = _Assets.path("scienceqa")
+        self.assertEqual(len(scienceqa.load_problems(data_dir)), 3)
+        self.assertEqual(scienceqa.load_split_ids(data_dir, "test"), ["1", "2", "3"])
+
+    def test_split_into_chunks(self):
+        """Chunks are contiguous, cover the list and the last one may be shorter."""
+        items = list(range(7))
+        chunks = [scienceqa.split_into_chunks(items, 3, k) for k in range(3)]
+        self.assertEqual(chunks, [[0, 1, 2], [3, 4, 5], [6]])
+        with self.assertRaises(ValueError):
+            scienceqa.split_into_chunks(items, 3, 3)
+
+    def test_extract_answer(self):
+        """The answer letter is parsed from the usual response endings."""
+        self.assertEqual(scienceqa.extract_answer("LECTURE: ... ###\nANSWER: B."), "B")
+        self.assertEqual(scienceqa.extract_answer("The answer is C."), "C")
+        self.assertEqual(scienceqa.extract_answer("ANSWER: A. then ANSWER: D."), "D")
+        self.assertEqual(scienceqa.extract_answer("I pick (E)"), "E")
+        self.assertIsNone(scienceqa.extract_answer("no idea"))
+        self.assertIsNone(scienceqa.extract_answer(""))
+
+    def test_problem_categories(self):
+        """Subject, context and grade categories follow the ScienceQA convention."""
+        self.assertEqual(scienceqa.problem_categories(self.problem), ["ALL", "LAN", "TXT", "G1-6"])
+        problem = dict(self.problem, hint="", image="x.png", subject="natural science", grade="grade9")
+        self.assertEqual(scienceqa.problem_categories(problem), ["ALL", "NAT", "IMG", "G7-12"])
+        problem = dict(self.problem, hint="", subject="social science")
+        self.assertEqual(scienceqa.problem_categories(problem), ["ALL", "SOC", "NO", "G1-6"])
+
+    def test_score_predictions(self):
+        """Accuracy counts parsed correct answers; invalid and unparsable answers are wrong."""
+        problems = scienceqa.load_problems(_Assets.path("scienceqa"))
+        records = [{"question_id": "1", "text": "ANSWER: B."}, {"question_id": "2", "text": "ANSWER: E."},
+                   {"question_id": "3", "text": "nothing"}]
+        result = scienceqa.score_predictions(records, problems)
+        self.assertEqual((result["n"], result["correct"], result["parse_fail"]), (3, 1, 1))
+        self.assertAlmostEqual(result["ALL"], 100 / 3)
+        self.assertAlmostEqual(result["LAN"], 100.0)
+        self.assertAlmostEqual(result["NAT"], 0.0)
+        self.assertIn("ALL=33.33", scienceqa.format_scores(result))
+        self.assertIn("correct=1/3", scienceqa.format_scores(result))
+
+    def test_build_samples(self):
+        """Samples carry token ids with one image token, the preprocessed image and the shown prompt."""
+        tokenizer, _, processor = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
+        data_dir = _Assets.path("scienceqa")
+        problems = scienceqa.load_problems(data_dir)
+        samples = scienceqa.build_samples(problems, ["1", "2"], tokenizer, processor,
+                                          os.path.join(data_dir, "images"), "test")
+        self.assertIsNone(samples[0]["image"])
+        self.assertEqual(int((samples[0]["input_ids"] == prompting.IMAGE_TOKEN_INDEX).sum()), 0)
+        self.assertEqual(tuple(samples[1]["image"].shape), (3, 32, 32))
+        self.assertEqual(samples[1]["image"].dtype, torch.float16)
+        self.assertEqual(int((samples[1]["input_ids"] == prompting.IMAGE_TOKEN_INDEX).sum()), 1)
+        self.assertTrue(samples[1]["prompt"].startswith("<image>\nWhich figure"))
 
 
 if __name__ == "__main__":
