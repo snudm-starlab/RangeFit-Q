@@ -1136,7 +1136,13 @@ class TestDemo(unittest.TestCase):
 
     def test_describe(self):
         """describe shows the question, the response and whether the parsed answer is correct."""
-        problem = {"question": "Which?", "hint": "", "choices": ["a", "b"], "answer": 1, "image": None}
+        problem = {
+            "question": "Which?",
+            "hint": "",
+            "choices": ["a", "b"],
+            "answer": 1,
+            "image": None,
+        }
         text = demo.describe(problem, "ANSWER: B.")
         self.assertIn("Q: Which?", text)
         self.assertTrue(text.endswith("predicted B, answer B -> correct"))
@@ -1144,9 +1150,23 @@ class TestDemo(unittest.TestCase):
 
     def test_demo_main(self):
         """The demo answers the requested tiny ScienceQA problems on the CPU."""
-        argv = ["demo.py", "--model-path", _Assets.path("llava"), "--data-dir",
-                _Assets.path("scienceqa"), "--device", "cpu", "--no-graph", "--max-new-tokens", "3",
-                "--max-len", "256", "--ids", "1", "2"]
+        argv = [
+            "demo.py",
+            "--model-path",
+            _Assets.path("llava"),
+            "--data-dir",
+            _Assets.path("scienceqa"),
+            "--device",
+            "cpu",
+            "--no-graph",
+            "--max-new-tokens",
+            "3",
+            "--max-len",
+            "256",
+            "--ids",
+            "1",
+            "2",
+        ]
         with unittest.mock.patch("sys.argv", argv), unittest.mock.patch("builtins.print") as out:
             demo.main()
         printed = [call.args[0] for call in out.call_args_list if call.args]
