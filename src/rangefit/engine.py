@@ -205,3 +205,86 @@ class LlavaEngine:
         last = torch.tensor([length - 1 for length in lengths], device=self.device)
         hidden = self.decoder.norm(hidden[torch.arange(len(embeds), device=self.device), last])
         return lengths, self.model.lm_head(hidden).argmax(-1).tolist()
+
+    def _start(self, queue, free, active):
+        """Moves prompts from `queue` into free slots (prefilled in batches of `prefill_batch`)."""
+        while free and queue:
+            take = min(len(free), self.prefill_batch, len(queue))
+            batch = [queue.pop(0) for _ in range(take)]
+            slots = [free.pop(0) for _ in range(take)]
+            lengths, first = self.prefill(batch, slots)
+            for sample, slot, length, token in zip(batch, slots, lengths, first):
+                budget = min(self.max_new_tokens, self.max_len - length - 1)
+                if budget < self.max_new_tokens:
+                    print(f"[engine] warning: prompt {sample['id']} has {length} tokens; "
+                          f"generation budget capped to {budget}", flush=True)
+                active[slot] = {"sample": sample, "len": length, "gen": [token], "budget": budget}
+
+    def _finish(self, active, free, callback):
+        """Releases the slots whose sequence emitted EOS or reached its budget; returns their results."""
+        results = {}
+        for slot in list(active.keys()):
+            state = active[slot]
+            generated = state["gen"]
+            if generated[-1] != self.tokenizer.eos_token_id and len(generated) < state["budget"]:
+                continue
+            if generated[-1] == self.tokenizer.eos_token_id:
+                generated = generated[:-1]
+            text = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
+            results[state["sample"]["id"]] = text
+            if callback is not None:
+                callback(state["sample"]["id"], text)
+            del active[slot]
+            free.append(slot)
+        return results
+
+    def _step(self, active):
+        """Runs one decode step for all active slots and appends the generated tokens."""
+        tokens = torch.full((self.num_slots,), self.tokenizer.eos_token_id, dtype=torch.long)
+        positions = torch.zeros(self.num_slots, dtype=torch.long)
+        mask = None
+        longest = max(state["len"] + 1 for state in active.values())
+        kv_len = min(self.max_len, int(math.ceil(longest / self.bucket)) * self.bucket)
+        mask = torch.zeros(self.num_slots, 1, 1, kv_len, dtype=torch.bool)
+        mask[:, 0, 0, 0] = True  # idle slots attend to position 0 only (their output is ignored)
+        for slot, state in active.items():
+            tokens[slot] = state["gen"][-1]
+            positions[slot] = state["len"]
+            mask[slot, 0, 0, :state["len"] + 1] = True
+        self._get_mask(kv_len).copy_(mask.to(self.device, non_blocking=True))
+        self.static["token"].copy_(tokens.to(self.device, non_blocking=True))
+        self.static["pos"].copy_(positions.to(self.device, non_blocking=True))
+        self._decode(kv_len)
+        out = self.static["out"].tolist()
+        for slot, state in active.items():
+            state["gen"].append(out[slot])
+            state["len"] += 1
+
+    @torch.no_grad()
+    def run(self, samples, callback=None, log_every=200):
+        """Greedily decodes all samples.
+
+        :param samples: list of dicts {id, input_ids, image}
+        :param callback: optional function callback(id, text) called when a sequence finishes
+        :param log_every: print the progress every `log_every` finished sequences (0 = never)
+        :return: dict id -> generated text
+        """
+        queue = list(samples)
+        free = list(range(self.num_slots))
+        active = {}
+        results = {}
+        start = time.time()
+        while queue or active:
+            if free and queue:
+                self._start(queue, free, active)
+            finished = self._finish(active, free, callback)
+            for _ in finished:
+                results.update(finished)
+                if log_every and len(results) % log_every == 0:
+                    elapsed = time.time() - start
+                    print(f"[engine] {len(results)}/{len(samples)} done, {elapsed:.0f}s, "
+                          f"{elapsed / len(results):.2f}s/q", flush=True)
+            if not active or (free and queue):
+                continue
+            self._step(active)
+        return results
