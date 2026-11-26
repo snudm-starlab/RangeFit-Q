@@ -44,3 +44,38 @@ def format_question(problem):
     if problem["image"] is not None:
         text = f"{text}\n<image>"
     return text
+
+
+def load_problems(data_dir):
+    """Loads problems.json of ScienceQA.
+
+    :param data_dir: directory containing problems.json
+    :return: dict problem id -> problem
+    """
+    with open(os.path.join(data_dir, "problems.json"), encoding="utf-8") as file:
+        return json.load(file)
+
+
+def load_split_ids(data_dir, split):
+    """Returns the problem ids of one split, in the official order.
+
+    :param data_dir: directory containing pid_splits.json
+    :param split: "train", "val" or "test"
+    :return: list of problem id strings
+    """
+    with open(os.path.join(data_dir, "pid_splits.json"), encoding="utf-8") as file:
+        return [str(pid) for pid in json.load(file)[split]]
+
+
+def split_into_chunks(items, num_chunks, chunk_index):
+    """Returns the `chunk_index`-th of `num_chunks` contiguous chunks of `items` (the last may be shorter).
+
+    :param items: list to split
+    :param num_chunks: number of chunks
+    :param chunk_index: index of the returned chunk
+    :return: sub-list
+    """
+    if not 0 <= chunk_index < num_chunks:
+        raise ValueError(f"chunk index {chunk_index} out of range for {num_chunks} chunks")
+    size = (len(items) + num_chunks - 1) // num_chunks
+    return items[chunk_index * size:(chunk_index + 1) * size]
