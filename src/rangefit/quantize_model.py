@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -22,6 +22,7 @@ Quantized: every linear layer of the LLM decoder (q/k/v/o/gate/up/down) and the 
 (weights INT4 per output channel, activations INT4 per token).  Kept in fp16: the CLIP vision tower,
 the token embeddings, the lm_head, the RMSNorms and the KV cache.
 """
+
 import gc
 import os
 from dataclasses import asdict, dataclass
@@ -34,18 +35,27 @@ from rangefit.qlinear import QuantLinear
 from rangefit.quantizer import ActQuantizer
 from rangefit.rotation import fuse_rmsnorm, random_hadamard_matrix, rotate_model
 
-LAYER_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-                 "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
-SHARED_INPUT_GROUPS = (("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
-                       ("mlp.gate_proj", "mlp.up_proj"))
+LAYER_LINEARS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+)
+SHARED_INPUT_GROUPS = (
+    ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+    ("mlp.gate_proj", "mlp.up_proj"),
+)
 
 
 @dataclass
 class QuantConfig:
     """Settings of the W4A4 quantization.
 
-    act_clip is the clipping ratio of the max-based range (act_rms False) or the RMS multiplier alpha of
-    the RangeFit range (act_rms True).
+    act_clip is the clipping ratio of the max-based range (act_rms False) or the RMS multiplier
+    alpha of the RangeFit range (act_rms True).
     """
 
     w_bits: int = 4
@@ -100,7 +110,8 @@ def make_act_quantizer(config):
 
 
 def wrap_linears(model, config, rotated):
-    """Replaces the target nn.Linear modules by QuantLinear (online Hadamard + activation quantizer).
+    """Replaces the target nn.Linear modules by QuantLinear (online Hadamard + activation
+    quantizer).
 
     :param model: LLaVA-LLaMA model (modified in place)
     :param config: QuantConfig
@@ -115,7 +126,11 @@ def wrap_linears(model, config, rotated):
                 pre = OnlineHadamard(cfg.hidden_size, "heads", cfg.num_attention_heads)
             if rotated and name == "mlp.down_proj":
                 pre = OnlineHadamard(cfg.intermediate_size, "full")
-            set_submodule(layer, name, QuantLinear(get_submodule(layer, name), make_act_quantizer(config), pre))
+            set_submodule(
+                layer,
+                name,
+                QuantLinear(get_submodule(layer, name), make_act_quantizer(config), pre),
+            )
         for group in SHARED_INPUT_GROUPS:
             share = {}
             for name in group:
@@ -129,7 +144,8 @@ def wrap_linears(model, config, rotated):
 
 
 def quant_linears(model):
-    """Lists the QuantLinear modules of the model in a fixed order (layers first, then the projector).
+    """Lists the QuantLinear modules of the model in a fixed order (layers first, then the
+    projector).
 
     :param model: LLaVA-LLaMA model
     :return: list of (name, QuantLinear)

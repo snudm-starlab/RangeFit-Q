@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,10 +16,12 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 rangefit/quantizer.py
-    - Weight quantizer (symmetric per-output-channel INT4, round-to-nearest with MSE clipping search)
+    - Weight quantizer (symmetric per-output-channel INT4, round-to-nearest with MSE clipping
+      search)
     - Activation quantizers (per-token INT4: max-based range of QuaRot and the RangeFit range)
     - 4-bit packing of the integer weight codes
 """
+
 import functools
 
 import torch
@@ -67,7 +69,12 @@ def search_weight_scale(weight, bits, grid=100, max_shrink=0.8, norm=2.4):
     best_err = torch.full((weight.shape[0], 1), float("inf"), device=weight.device)
     for step in range(int(max_shrink * grid)):
         scale, _, _ = weight_qparams(weight, bits, 1 - step / grid)
-        err = (fake_quantize_weight(weight, scale, qmin, qmax) - weight).abs().pow(norm).sum(dim=1, keepdim=True)
+        err = (
+            (fake_quantize_weight(weight, scale, qmin, qmax) - weight)
+            .abs()
+            .pow(norm)
+            .sum(dim=1, keepdim=True)
+        )
         better = err < best_err
         best_err = torch.where(better, err, best_err)
         best_scale = torch.where(better, scale, best_scale)
@@ -96,7 +103,8 @@ def quantize_weight_rtn(weight, bits=4, mse=True):
 def pack_int4(codes):
     """Packs signed 4-bit integer codes two per byte (low nibble = even column).
 
-    :param codes: tensor of shape (rows, cols) with integer values in [-8, 7] and an even number of columns
+    :param codes: tensor of shape (rows, cols) with integer values in [-8, 7] and an even number of
+        columns
     :return: uint8 tensor of shape (rows, cols // 2)
     """
     rows, cols = codes.shape
@@ -127,9 +135,10 @@ def token_range(x, clip, use_rms):
     max-based (QuaRot):  a_t = clip * max_k |x_tk|
     RangeFit:            a_t = min(clip * RMS(x_t), max_k |x_tk|)
 
-    After the Hadamard rotation the entries of a token are close to a zero-mean Gaussian, so RMS(x_t) is an
-    efficient estimate of its standard deviation, while the maximum of n Gaussian samples grows like
-    sqrt(2 ln n) standard deviations and wastes most of the 4-bit grid on values that almost never occur.
+    After the Hadamard rotation the entries of a token are close to a zero-mean Gaussian, so
+    RMS(x_t) is an efficient estimate of its standard deviation, while the maximum of n Gaussian
+    samples grows like sqrt(2 ln n) standard deviations and wastes most of the 4-bit grid on values
+    that almost never occur.
 
     :param x: float32 tensor (..., channels)
     :param clip: clipping ratio (max-based) or the multiplier alpha of the RMS (RangeFit)
@@ -146,9 +155,10 @@ def token_range(x, clip, use_rms):
 def fake_quantize_activation(x, bits=4, clip=1.0, use_rms=False, midrise=False):
     """Per-token symmetric fake quantization (reference PyTorch implementation).
 
-    The default grid has the integer levels {-2^(b-1), ..., 2^(b-1) - 1} * s with s = a_t / (2^(b-1) - 1).
-    The midrise grid uses the 2^b half-integer levels {-2^(b-1) + 1/2, ..., 2^(b-1) - 1/2} * s with
-    s = a_t / (2^(b-1) - 1/2): all 16 levels are used symmetrically and the outermost level equals a_t.
+    The default grid has the integer levels {-2^(b-1), ..., 2^(b-1) - 1} * s with s = a_t / (2^(b-1)
+    - 1). The midrise grid uses the 2^b half-integer levels {-2^(b-1) + 1/2, ..., 2^(b-1) - 1/2} * s
+    with s = a_t / (2^(b-1) - 1/2): all 16 levels are used symmetrically and the outermost level
+    equals a_t.
 
     :param x: activation tensor (..., channels)
     :param bits: number of bits
@@ -184,9 +194,10 @@ def _triton_available():
 class ActQuantizer(torch.nn.Module):
     """Per-token dynamic activation quantizer.
 
-    The range of every token is computed at run time from the token itself, so the quantized activations
-    can be fed to an integer GEMM with one scale per token (and one scale per output channel of the weight).
-    CUDA inputs use a fused Triton kernel; other inputs use the reference PyTorch implementation.
+    The range of every token is computed at run time from the token itself, so the quantized
+    activations can be fed to an integer GEMM with one scale per token (and one scale per output
+    channel of the weight). CUDA inputs use a fused Triton kernel; other inputs use the reference
+    PyTorch implementation.
     """
 
     use_triton = True
@@ -215,9 +226,13 @@ class ActQuantizer(torch.nn.Module):
         if not self.enabled:
             return x
         if x.is_cuda and ActQuantizer.use_triton and _triton_available():
-            from rangefit.triton_kernels import \
-                fake_quantize_activation_triton  # pylint: disable=import-outside-toplevel
-            return fake_quantize_activation_triton(x, self.bits, self.clip, self.use_rms, self.midrise)
+            from rangefit.triton_kernels import (
+                fake_quantize_activation_triton,
+            )  # pylint: disable=import-outside-toplevel
+
+            return fake_quantize_activation_triton(
+                x, self.bits, self.clip, self.use_rms, self.midrise
+            )
         return fake_quantize_activation(x, self.bits, self.clip, self.use_rms, self.midrise)
 
     def extra_repr(self):

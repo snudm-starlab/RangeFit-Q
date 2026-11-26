@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,12 +16,13 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 unit_test.py
-    - Unit tests of RangeFit-Q (Hadamard transforms, rotations, quantizers, QuantLinear, LLaVA model,
-      prompting, ScienceQA utilities, decoding engine, command-line interface)
+    - Unit tests of RangeFit-Q (Hadamard transforms, rotations, quantizers, QuantLinear, LLaVA
+      model, prompting, ScienceQA utilities, decoding engine, command-line interface)
 
 Run from the src directory:
     python -m unittest unit_test.py
 """
+
 import math
 import os
 import tempfile
@@ -33,8 +34,18 @@ import torch
 
 import main
 import report_compression
-from rangefit import (compression, engine, hadamard, llava_model, prompting, qlinear, quantize_model, quantizer,
-                      rotation, scienceqa)
+from rangefit import (
+    compression,
+    engine,
+    hadamard,
+    llava_model,
+    prompting,
+    qlinear,
+    quantize_model,
+    quantizer,
+    rotation,
+    scienceqa,
+)
 
 
 class TestHadamard(unittest.TestCase):
@@ -49,7 +60,9 @@ class TestHadamard(unittest.TestCase):
         """Sylvester matrices satisfy H H^T = n I."""
         for order in (1, 2, 4, 64):
             mat = hadamard.sylvester_matrix(order)
-            self.assertTrue(torch.equal(mat @ mat.t(), order * torch.eye(order, dtype=torch.float64)))
+            self.assertTrue(
+                torch.equal(mat @ mat.t(), order * torch.eye(order, dtype=torch.float64))
+            )
 
     def test_sylvester_rejects_non_power_of_two(self):
         """Sylvester construction fails for sizes that are not powers of two."""
@@ -61,7 +74,9 @@ class TestHadamard(unittest.TestCase):
         for prime in (3, 7, 11, 19, 43, 107):
             mat = hadamard.paley_matrix(prime)
             order = prime + 1
-            self.assertTrue(torch.equal(mat @ mat.t(), order * torch.eye(order, dtype=torch.float64)))
+            self.assertTrue(
+                torch.equal(mat @ mat.t(), order * torch.eye(order, dtype=torch.float64))
+            )
             self.assertTrue(torch.equal(mat.abs(), torch.ones(order, order, dtype=torch.float64)))
 
     def test_paley_rejects_bad_prime(self):
@@ -117,7 +132,9 @@ class TestHadamard(unittest.TestCase):
         """OnlineHadamard in heads mode equals x @ (H_heads kron I_head_dim)."""
         heads, head_dim = 4, 20
         x = torch.randn(2, 3, heads * head_dim, dtype=torch.float64)
-        expected = x @ torch.kron(hadamard.hadamard_matrix(heads), torch.eye(head_dim, dtype=torch.float64))
+        expected = x @ torch.kron(
+            hadamard.hadamard_matrix(heads), torch.eye(head_dim, dtype=torch.float64)
+        )
         module = hadamard.OnlineHadamard(heads * head_dim, "heads", heads)
         self.assertTrue(torch.allclose(module(x), expected))
 
@@ -129,7 +146,8 @@ class TestHadamard(unittest.TestCase):
             hadamard.OnlineHadamard(40, "heads", 3)
 
     def test_spreads_outlier(self):
-        """A single large channel is spread evenly over all channels (the motivation of the rotation)."""
+        """A single large channel is spread evenly over all channels (the motivation of the
+        rotation)."""
         x = torch.zeros(1, 128, dtype=torch.float64)
         x[0, 7] = 100.0
         y = hadamard.hadamard_transform(x)
@@ -247,7 +265,8 @@ class TestActivationQuantizer(unittest.TestCase):
         self.assertLessEqual(codes.abs().max().item(), 8 + 1e-4)
 
     def test_midrise_levels(self):
-        """The midrise grid produces the 16 half-integer levels (k + 0.5) * s with the top level at a_t."""
+        """The midrise grid produces the 16 half-integer levels (k + 0.5) * s with the top level at
+        a_t."""
         out = quantizer.fake_quantize_activation(self.x, 4, 2.6, use_rms=True, midrise=True)
         rng = quantizer.token_range(self.x, 2.6, use_rms=True)
         half_codes = out / (rng / 7.5) - 0.5
@@ -258,10 +277,15 @@ class TestActivationQuantizer(unittest.TestCase):
         self.assertTrue(bool((out != 0).all()))
 
     def test_rangefit_lower_error_on_gaussian(self):
-        """On Gaussian tokens the RangeFit range has a lower error than the QuaRot range (max * 0.9)."""
+        """On Gaussian tokens the RangeFit range has a lower error than the QuaRot range (max *
+        0.9)."""
         x = torch.randn(256, 5120)
         err_max = (quantizer.fake_quantize_activation(x, 4, 0.9) - x).pow(2).mean()
-        err_fit = (quantizer.fake_quantize_activation(x, 4, 2.6, use_rms=True, midrise=True) - x).pow(2).mean()
+        err_fit = (
+            (quantizer.fake_quantize_activation(x, 4, 2.6, use_rms=True, midrise=True) - x)
+            .pow(2)
+            .mean()
+        )
         self.assertLess(err_fit.item(), 0.7 * err_max.item())
 
     def test_dtype_and_shape_preserved(self):
@@ -273,7 +297,9 @@ class TestActivationQuantizer(unittest.TestCase):
 
     def test_zero_token(self):
         """An all-zero token stays finite."""
-        out = quantizer.fake_quantize_activation(torch.zeros(2, 16), 4, 2.6, use_rms=True, midrise=True)
+        out = quantizer.fake_quantize_activation(
+            torch.zeros(2, 16), 4, 2.6, use_rms=True, midrise=True
+        )
         self.assertTrue(bool(torch.isfinite(out).all()))
 
     def test_more_bits_less_error(self):
@@ -298,9 +324,17 @@ class TestActivationQuantizer(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
     def test_triton_matches_torch(self):
         """The Triton kernel matches the PyTorch reference for every range/grid combination."""
-        from rangefit.triton_kernels import fake_quantize_activation_triton  # pylint: disable=import-outside-toplevel
+        from rangefit.triton_kernels import (
+            fake_quantize_activation_triton,
+        )  # pylint: disable=import-outside-toplevel
+
         x = (torch.randn(37, 5120) * 3).half().cuda()
-        for clip, use_rms, midrise in ((0.9, False, False), (2.6, True, True), (2.6, True, False), (1.0, False, True)):
+        for clip, use_rms, midrise in (
+            (0.9, False, False),
+            (2.6, True, True),
+            (2.6, True, False),
+            (1.0, False, True),
+        ):
             ref = quantizer.fake_quantize_activation(x, 4, clip, use_rms, midrise).float()
             out = fake_quantize_activation_triton(x, 4, clip, use_rms, midrise).float()
             scale = x.float().abs().amax(dim=1, keepdim=True) / 7
@@ -310,7 +344,10 @@ class TestActivationQuantizer(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
     def test_triton_dequant_matches_torch(self):
         """The Triton INT4 dequantization kernel matches unpack_int4 exactly."""
-        from rangefit.triton_kernels import dequantize_int4_triton  # pylint: disable=import-outside-toplevel
+        from rangefit.triton_kernels import (
+            dequantize_int4_triton,
+        )  # pylint: disable=import-outside-toplevel
+
         weight = torch.randn(48, 2048).half()
         dequant, info = quantizer.quantize_weight_rtn(weight, 4)
         packed = quantizer.pack_int4(info["codes"]).cuda()
@@ -351,7 +388,9 @@ class TestQuantLinear(unittest.TestCase):
         pre = hadamard.OnlineHadamard(64, "full")
         act = quantizer.ActQuantizer(4, 2.6, use_rms=True, midrise=True)
         module = qlinear.QuantLinear(self.linear, act, pre)
-        expected = torch.nn.functional.linear(act(pre(self.x)), self.linear.weight, self.linear.bias)
+        expected = torch.nn.functional.linear(
+            act(pre(self.x)), self.linear.weight, self.linear.bias
+        )
         self.assertTrue(torch.equal(module(self.x), expected))
 
     def test_shared_input_quantized_once(self):
@@ -404,7 +443,8 @@ class TestQuantLinear(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
     def test_packed_on_gpu(self):
-        """Packed weights on the GPU (Triton dequantization) give the same output as fp16 weights."""
+        """Packed weights on the GPU (Triton dequantization) give the same output as fp16
+        weights."""
         module = qlinear.QuantLinear(self.linear, quantizer.ActQuantizer(4, 2.6, True, True))
         module.quantize_weight(4, "cuda")
         x = self.x.cuda()
@@ -416,11 +456,24 @@ class TestQuantLinear(unittest.TestCase):
 
 
 def tiny_config(**overrides):
-    """Returns the configuration of a tiny LLaVA-LLaMA model (sizes with non-power-of-two Hadamards)."""
-    values = {"vocab_size": 96, "hidden_size": 80, "intermediate_size": 160, "num_hidden_layers": 2,
-              "num_attention_heads": 4, "max_position_embeddings": 256, "mm_hidden_size": 24,
-              "rms_norm_eps": 1e-6, "pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2,
-              "mm_vision_tower": "", "mm_vision_select_layer": -2, "mm_vision_select_feature": "patch"}
+    """Returns the configuration of a tiny LLaVA-LLaMA model (sizes with non-power-of-two
+    Hadamards)."""
+    values = {
+        "vocab_size": 96,
+        "hidden_size": 80,
+        "intermediate_size": 160,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "max_position_embeddings": 256,
+        "mm_hidden_size": 24,
+        "rms_norm_eps": 1e-6,
+        "pad_token_id": 0,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "mm_vision_tower": "",
+        "mm_vision_select_layer": -2,
+        "mm_vision_select_feature": "patch",
+    }
     values.update(overrides)
     return llava_model.LlavaConfig(**values)
 
@@ -438,15 +491,19 @@ def tiny_llava(seed=0, **overrides):
     return model.half().eval()
 
 
-_CORPUS = ("Which figure of speech is used in this text? Context: N/A Options: (A) chiasmus (B) apostrophe\n"
-           "Which tense does the sentence use? Mona will place the pan on the stove.\n"
-           "LECTURE: Figures of speech are words or phrases that use language in a nonliteral way.\n"
-           "SOLUTION: The text uses apostrophe, a direct address to an absent person. ANSWER: B.\n"
-           "A chat between a curious human and an artificial intelligence assistant. USER: ASSISTANT:\n")
+_CORPUS = (
+    "Which figure of speech is used in this text? Context: N/A\n"
+    "Options: (A) chiasmus (B) apostrophe\n"
+    "Which tense does the sentence use? Mona will place the pan on the stove.\n"
+    "LECTURE: Figures of speech are words or phrases that use language in a nonliteral way.\n"
+    "SOLUTION: The text uses apostrophe, a direct address to an absent person. ANSWER: B.\n"
+    "A chat between a curious human and an artificial intelligence assistant. USER: ASSISTANT:\n"
+)
 
 
 class _Assets:
-    """Lazily created test assets: tiny CLIP model, tiny tokenizer, tiny LLaVA checkpoint, tiny ScienceQA."""
+    """Lazily created test assets: tiny CLIP model, tiny tokenizer, tiny LLaVA checkpoint, tiny
+    ScienceQA."""
 
     _dir = None
 
@@ -465,35 +522,87 @@ class _Assets:
         import json
         import sentencepiece as spm
         from PIL import Image
-        from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModel, LlamaTokenizer
+        from transformers import (
+            CLIPImageProcessor,
+            CLIPVisionConfig,
+            CLIPVisionModel,
+            LlamaTokenizer,
+        )
+
         clip_dir = os.path.join(root, "clip")
-        vision = CLIPVisionModel(CLIPVisionConfig(hidden_size=24, intermediate_size=48, num_hidden_layers=2,
-                                                  num_attention_heads=2, image_size=32, patch_size=8))
+        vision = CLIPVisionModel(
+            CLIPVisionConfig(
+                hidden_size=24,
+                intermediate_size=48,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                image_size=32,
+                patch_size=8,
+            )
+        )
         vision.save_pretrained(clip_dir)
-        CLIPImageProcessor(size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}).save_pretrained(clip_dir)
+        CLIPImageProcessor(
+            size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}
+        ).save_pretrained(clip_dir)
         corpus = os.path.join(root, "corpus.txt")
         with open(corpus, "w", encoding="utf-8") as file:
             file.write(_CORPUS * 4)
-        spm.SentencePieceTrainer.train(input=corpus, model_prefix=os.path.join(root, "sp"), vocab_size=96,
-                                       model_type="bpe", unk_id=0, bos_id=1, eos_id=2, pad_id=-1,
-                                       hard_vocab_limit=False, minloglevel=2)
+        spm.SentencePieceTrainer.train(
+            input=corpus,
+            model_prefix=os.path.join(root, "sp"),
+            vocab_size=96,
+            model_type="bpe",
+            unk_id=0,
+            bos_id=1,
+            eos_id=2,
+            pad_id=-1,
+            hard_vocab_limit=False,
+            minloglevel=2,
+        )
         model_dir = os.path.join(root, "llava")
         LlamaTokenizer(vocab_file=os.path.join(root, "sp.model")).save_pretrained(model_dir)
         model = tiny_llava(mm_vision_tower=clip_dir)
         model.save_pretrained(model_dir)
         data_dir = os.path.join(root, "scienceqa")
         problems = {
-            "1": {"question": "Which tense does the sentence use?", "hint": "Mona will place the pan.",
-                  "choices": ["past tense", "future tense", "present tense"], "answer": 1, "image": None,
-                  "subject": "language science", "grade": "grade4", "lecture": "", "solution": ""},
-            "2": {"question": "Which figure of speech is used?", "hint": "", "choices": ["chiasmus", "apostrophe"],
-                  "answer": 1, "image": "image.png", "subject": "natural science", "grade": "grade8",
-                  "lecture": "", "solution": ""},
-            "3": {"question": "Which word is a noun?", "hint": "", "choices": ["run", "pan"], "answer": 1,
-                  "image": None, "subject": "social science", "grade": "grade11", "lecture": "", "solution": ""},
+            "1": {
+                "question": "Which tense does the sentence use?",
+                "hint": "Mona will place the pan.",
+                "choices": ["past tense", "future tense", "present tense"],
+                "answer": 1,
+                "image": None,
+                "subject": "language science",
+                "grade": "grade4",
+                "lecture": "",
+                "solution": "",
+            },
+            "2": {
+                "question": "Which figure of speech is used?",
+                "hint": "",
+                "choices": ["chiasmus", "apostrophe"],
+                "answer": 1,
+                "image": "image.png",
+                "subject": "natural science",
+                "grade": "grade8",
+                "lecture": "",
+                "solution": "",
+            },
+            "3": {
+                "question": "Which word is a noun?",
+                "hint": "",
+                "choices": ["run", "pan"],
+                "answer": 1,
+                "image": None,
+                "subject": "social science",
+                "grade": "grade11",
+                "lecture": "",
+                "solution": "",
+            },
         }
         os.makedirs(os.path.join(data_dir, "images", "test", "2"))
-        Image.new("RGB", (40, 36), (200, 30, 90)).save(os.path.join(data_dir, "images", "test", "2", "image.png"))
+        Image.new("RGB", (40, 36), (200, 30, 90)).save(
+            os.path.join(data_dir, "images", "test", "2", "image.png")
+        )
         with open(os.path.join(data_dir, "problems.json"), "w", encoding="utf-8") as file:
             json.dump(problems, file)
         with open(os.path.join(data_dir, "pid_splits.json"), "w", encoding="utf-8") as file:
@@ -581,7 +690,8 @@ class TestRotation(unittest.TestCase):
         self.assertGreater((after.float() - before.float()).abs().max().item(), 1e-2)
 
     def test_projector_invariance(self):
-        """The rotated projector with its online input Hadamard outputs the original output times R1."""
+        """The rotated projector with its online input Hadamard outputs the original output times
+        R1."""
         features = torch.randn(3, 24).half()
         expected = self.model.get_model().mm_projector(features).double()
         config = quantize_model.QuantConfig(w_bits=16, a_bits=16)
@@ -604,7 +714,9 @@ class TestQuantizeModel(unittest.TestCase):
         """The presets encode QuaRot (max * 0.9) and RangeFit-Q (2.6 * RMS, midrise)."""
         quarot, rangefit = quantize_model.PRESETS["quarot"], quantize_model.PRESETS["rangefit"]
         self.assertEqual((quarot.act_clip, quarot.act_rms, quarot.act_midrise), (0.9, False, False))
-        self.assertEqual((rangefit.act_clip, rangefit.act_rms, rangefit.act_midrise), (2.6, True, True))
+        self.assertEqual(
+            (rangefit.act_clip, rangefit.act_rms, rangefit.act_midrise), (2.6, True, True)
+        )
         self.assertEqual((rangefit.w_bits, rangefit.a_bits), (4, 4))
 
     def test_submodule_helpers(self):
@@ -616,7 +728,8 @@ class TestQuantizeModel(unittest.TestCase):
         self.assertIs(layer.mlp.up_proj, new)
 
     def test_wrap_linears(self):
-        """Every decoder linear and the projector become QuantLinear with the right online transforms."""
+        """Every decoder linear and the projector become QuantLinear with the right online
+        transforms."""
         quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
         found = quantize_model.quant_linears(self.model)
         self.assertEqual(len(found), 2 * 7 + 1)
@@ -633,13 +746,17 @@ class TestQuantizeModel(unittest.TestCase):
     def test_wrap_without_rotation(self):
         """Without rotation no online Hadamard is inserted."""
         quantize_model.wrap_linears(self.model, quantize_model.PRESETS["quarot"], rotated=False)
-        self.assertTrue(all(module.pre is None for _, module in quantize_model.quant_linears(self.model)))
+        self.assertTrue(
+            all(module.pre is None for _, module in quantize_model.quant_linears(self.model))
+        )
 
     def test_wrap_rejects_mlp_projector(self):
         """Only the linear projector of LLaVA-v1 is supported."""
         self.model.get_model().mm_projector = torch.nn.Sequential(torch.nn.Linear(24, 80))
         with self.assertRaises(NotImplementedError):
-            quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
+            quantize_model.wrap_linears(
+                self.model, quantize_model.PRESETS["rangefit"], rotated=True
+            )
 
     def test_quantize_weights(self):
         """quantize_weights stores INT4 codes for every QuantLinear."""
@@ -654,20 +771,24 @@ class TestQuantizeModel(unittest.TestCase):
         config = quantize_model.QuantConfig(w_bits=16)
         quantize_model.wrap_linears(self.model, config, rotated=False)
         quantize_model.quantize_weights(self.model, config, device="cpu")
-        self.assertTrue(all(m.weight_codes is None for _, m in quantize_model.quant_linears(self.model)))
+        self.assertTrue(
+            all(m.weight_codes is None for _, m in quantize_model.quant_linears(self.model))
+        )
 
     def test_pipeline_error_grows_with_fewer_bits(self):
-        """The full pipeline is wired correctly: W8A8 stays close to fp16, W4A4 is finite and less accurate.
+        """The full pipeline is wired correctly: W8A8 stays close to fp16, W4A4 is finite and less
+        accurate.
 
-        (The advantage of the RangeFit range needs thousands of Gaussian channels; it is tested on the
-        quantizer level in TestActivationQuantizer.)
+        (The advantage of the RangeFit range needs thousands of Gaussian channels; it is tested on
+        the quantizer level in TestActivationQuantizer.)
         """
         expected = reference_logits(self.model, self.ids)
         errors = {}
         for bits in (8, 4):
             model = tiny_llava()
-            config = quantize_model.QuantConfig(w_bits=bits, a_bits=bits, act_clip=1.0, act_rms=False,
-                                                act_midrise=False)
+            config = quantize_model.QuantConfig(
+                w_bits=bits, a_bits=bits, act_clip=1.0, act_rms=False, act_midrise=False
+            )
             quantize_model.quantize_llava(model, config, device="cpu")
             logits = reference_logits(model, self.ids)
             self.assertTrue(bool(torch.isfinite(logits).all()))
@@ -676,7 +797,8 @@ class TestQuantizeModel(unittest.TestCase):
         self.assertGreater(errors[4], errors[8])
 
     def test_save_and_load(self):
-        """INT4 codes saved after quantization reproduce the same weights in a freshly rotated model."""
+        """INT4 codes saved after quantization reproduce the same weights in a freshly rotated
+        model."""
         config = quantize_model.PRESETS["rangefit"]
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "w4.pt")
@@ -685,10 +807,13 @@ class TestQuantizeModel(unittest.TestCase):
             quantize_model.quantize_llava(other, config, device="cpu", load_path=path)
             loaded = quantize_model.load_quantized(other, path)
         self.assertEqual(loaded, config)
-        for (_, first), (_, second) in zip(quantize_model.quant_linears(self.model),
-                                           quantize_model.quant_linears(other)):
+        for (_, first), (_, second) in zip(
+            quantize_model.quant_linears(self.model), quantize_model.quant_linears(other)
+        ):
             self.assertTrue(torch.equal(first.weight.data, second.weight.data))
-        self.assertTrue(torch.equal(reference_logits(self.model, self.ids), reference_logits(other, self.ids)))
+        self.assertTrue(
+            torch.equal(reference_logits(self.model, self.ids), reference_logits(other, self.ids))
+        )
 
     def test_save_requires_codes(self):
         """Saving a wrapped but unquantized model fails."""
@@ -739,12 +864,18 @@ class TestLlavaModel(unittest.TestCase):
             llava_model.CLIPVisionEncoder(_Assets.path("clip"), select_feature="all")
 
     def test_load_llava(self):
-        """load_llava restores the saved weights and attaches the vision tower and the image processor."""
-        tokenizer, model, processor = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu",
-                                                             verbose=False)
+        """load_llava restores the saved weights and attaches the vision tower and the image
+        processor."""
+        tokenizer, model, processor = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
         reference = tiny_llava(mm_vision_tower=_Assets.path("clip"))
         self.assertTrue(torch.equal(model.lm_head.weight, reference.lm_head.weight))
-        self.assertTrue(torch.equal(model.get_model().mm_projector.weight, reference.get_model().mm_projector.weight))
+        self.assertTrue(
+            torch.equal(
+                model.get_model().mm_projector.weight, reference.get_model().mm_projector.weight
+            )
+        )
         self.assertEqual(tokenizer.eos_token_id, 2)
         self.assertEqual(processor.crop_size["height"], 32)
         embeds = model.encode_images(torch.randn(1, 3, 32, 32).half())
@@ -783,7 +914,9 @@ class TestPrompting(unittest.TestCase):
 
     def test_tokenize_real_tokenizer(self):
         """With a LLaMA (sentencepiece) tokenizer the prompt is split around the image token."""
-        tokenizer, _, _ = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
+        tokenizer, _, _ = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
         prompt = prompting.build_chat_prompt("Which figure of speech is used?", has_image=True)
         ids = prompting.tokenize_with_image(prompt, tokenizer)
         self.assertEqual(ids[0].item(), tokenizer.bos_token_id)
@@ -793,13 +926,22 @@ class TestPrompting(unittest.TestCase):
 class TestScienceQA(unittest.TestCase):
     """Tests of rangefit.scienceqa."""
 
-    problem = {"question": "Which word is a noun?", "hint": "Read the  sentence.", "choices": ["run", "pan"],
-               "answer": 1, "image": None, "subject": "language science", "grade": "grade3"}
+    problem = {
+        "question": "Which word is a noun?",
+        "hint": "Read the  sentence.",
+        "choices": ["run", "pan"],
+        "answer": 1,
+        "image": None,
+        "subject": "language science",
+        "grade": "grade3",
+    }
 
     def test_format_question_text_only(self):
         """The QCM message lists question, context and options (double spaces collapsed)."""
         text = scienceqa.format_question(self.problem)
-        self.assertEqual(text, "Which word is a noun?\nContext: Read the sentence.\nOptions: (A) run (B) pan")
+        self.assertEqual(
+            text, "Which word is a noun?\nContext: Read the sentence.\nOptions: (A) run (B) pan"
+        )
 
     def test_format_question_with_image_and_no_hint(self):
         """Problems without a hint get the context N/A; image problems end with the placeholder."""
@@ -839,7 +981,9 @@ class TestScienceQA(unittest.TestCase):
     def test_problem_categories(self):
         """Subject, context and grade categories follow the ScienceQA convention."""
         self.assertEqual(scienceqa.problem_categories(self.problem), ["ALL", "LAN", "TXT", "G1-6"])
-        problem = dict(self.problem, hint="", image="x.png", subject="natural science", grade="grade9")
+        problem = dict(
+            self.problem, hint="", image="x.png", subject="natural science", grade="grade9"
+        )
         self.assertEqual(scienceqa.problem_categories(problem), ["ALL", "NAT", "IMG", "G7-12"])
         problem = dict(self.problem, hint="", subject="social science")
         self.assertEqual(scienceqa.problem_categories(problem), ["ALL", "SOC", "NO", "G1-6"])
@@ -847,8 +991,11 @@ class TestScienceQA(unittest.TestCase):
     def test_score_predictions(self):
         """Accuracy counts parsed correct answers; invalid and unparsable answers are wrong."""
         problems = scienceqa.load_problems(_Assets.path("scienceqa"))
-        records = [{"question_id": "1", "text": "ANSWER: B."}, {"question_id": "2", "text": "ANSWER: E."},
-                   {"question_id": "3", "text": "nothing"}]
+        records = [
+            {"question_id": "1", "text": "ANSWER: B."},
+            {"question_id": "2", "text": "ANSWER: E."},
+            {"question_id": "3", "text": "nothing"},
+        ]
         result = scienceqa.score_predictions(records, problems)
         self.assertEqual((result["n"], result["correct"], result["parse_fail"]), (3, 1, 1))
         self.assertAlmostEqual(result["ALL"], 100 / 3)
@@ -858,12 +1005,16 @@ class TestScienceQA(unittest.TestCase):
         self.assertIn("correct=1/3", scienceqa.format_scores(result))
 
     def test_build_samples(self):
-        """Samples carry token ids with one image token, the preprocessed image and the shown prompt."""
-        tokenizer, _, processor = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
+        """Samples carry token ids with one image token, the preprocessed image and the shown
+        prompt."""
+        tokenizer, _, processor = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
         data_dir = _Assets.path("scienceqa")
         problems = scienceqa.load_problems(data_dir)
-        samples = scienceqa.build_samples(problems, ["1", "2"], tokenizer, processor,
-                                          os.path.join(data_dir, "images"), "test")
+        samples = scienceqa.build_samples(
+            problems, ["1", "2"], tokenizer, processor, os.path.join(data_dir, "images"), "test"
+        )
         self.assertIsNone(samples[0]["image"])
         self.assertEqual(int((samples[0]["input_ids"] == prompting.IMAGE_TOKEN_INDEX).sum()), 0)
         self.assertEqual(tuple(samples[1]["image"].shape), (3, 32, 32))
@@ -893,12 +1044,24 @@ class TestEngine(unittest.TestCase):
         self.model = tiny_llava()
         self.tokenizer = _FakeTokenizer()
         torch.manual_seed(1)
-        self.samples = [{"id": str(i), "input_ids": torch.cat([torch.tensor([1]), torch.randint(3, 96, (n,))]),
-                         "image": None} for i, n in enumerate((5, 11, 8))]
+        self.samples = [
+            {
+                "id": str(i),
+                "input_ids": torch.cat([torch.tensor([1]), torch.randint(3, 96, (n,))]),
+                "image": None,
+            }
+            for i, n in enumerate((5, 11, 8))
+        ]
 
     def make_engine(self, **kwargs):
         """Creates a CPU engine for the tiny model."""
-        options = {"num_slots": 2, "max_new_tokens": 6, "max_len": 64, "use_graph": False, "device": "cpu"}
+        options = {
+            "num_slots": 2,
+            "max_new_tokens": 6,
+            "max_len": 64,
+            "use_graph": False,
+            "device": "cpu",
+        }
         options.update(kwargs)
         return engine.LlavaEngine(self.model, self.tokenizer, **options)
 
@@ -908,7 +1071,8 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(engine.rotate_half(x).tolist(), [-3.0, -4.0, 1.0, 2.0])
 
     def test_matches_naive_greedy(self):
-        """Continuous batching with a KV cache gives the same greedy outputs as full recomputation."""
+        """Continuous batching with a KV cache gives the same greedy outputs as full
+        recomputation."""
         results = self.make_engine().run(self.samples, log_every=0)
         for sample in self.samples:
             expected = naive_greedy(self.model, sample["input_ids"], 6)
@@ -921,26 +1085,38 @@ class TestEngine(unittest.TestCase):
         lengths, first = self.make_engine(num_slots=3).prefill(self.samples, [0, 1, 2])
         self.assertEqual(lengths, [6, 12, 9])
         for sample, token in zip(self.samples, first):
-            self.assertEqual(token, int(reference_logits(self.model, sample["input_ids"][None])[0, -1].argmax()))
+            self.assertEqual(
+                token, int(reference_logits(self.model, sample["input_ids"][None])[0, -1].argmax())
+            )
 
     def test_callback_called_for_every_sample(self):
         """The callback receives every finished sample exactly once."""
         seen = []
-        self.make_engine(num_slots=1).run(self.samples, callback=lambda i, t: seen.append(i), log_every=1)
+        self.make_engine(num_slots=1).run(
+            self.samples, callback=lambda i, t: seen.append(i), log_every=1
+        )
         self.assertEqual(sorted(seen), ["0", "1", "2"])
 
     def test_budget_capped_by_max_len(self):
         """Generation stops when the sequence reaches max_len."""
-        results = self.make_engine(max_new_tokens=50, max_len=16).run(self.samples[1:2], log_every=0)
+        results = self.make_engine(max_new_tokens=50, max_len=16).run(
+            self.samples[1:2], log_every=0
+        )
         self.assertLessEqual(len(results["1"].split()), 16 - 12 - 1)
 
     def test_embed_inserts_image_features(self):
         """The image token is replaced by the projected patch features of the image."""
-        _, model, _ = llava_model.load_llava(_Assets.path("llava"), vision_device="cpu", verbose=False)
-        eng = engine.LlavaEngine(model, self.tokenizer, num_slots=1, max_len=64, use_graph=False, device="cpu")
+        _, model, _ = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
+        eng = engine.LlavaEngine(
+            model, self.tokenizer, num_slots=1, max_len=64, use_graph=False, device="cpu"
+        )
         ids = torch.tensor([1, 5, prompting.IMAGE_TOKEN_INDEX, 7, 8])
         image = torch.randn(3, 32, 32).half()
-        embeds = eng.embed([{"input_ids": ids, "image": image}, {"input_ids": ids[:2], "image": None}])
+        embeds = eng.embed(
+            [{"input_ids": ids, "image": image}, {"input_ids": ids[:2], "image": None}]
+        )
         self.assertEqual(tuple(embeds[0].shape), (4 + 16, 80))
         self.assertEqual(tuple(embeds[1].shape), (2, 80))
         expected = model.encode_images(image[None])[0]
@@ -956,7 +1132,8 @@ class TestCompression(unittest.TestCase):
         quantize_model.wrap_linears(self.model, quantize_model.PRESETS["rangefit"], rotated=True)
 
     def test_weight_memory_counts(self):
-        """Parameter and byte counts follow 4 bits + one fp32 scale per row for INT4 layers, 16 bits else."""
+        """Parameter and byte counts follow 4 bits + one fp32 scale per row for INT4 layers, 16 bits
+        else."""
         memory = compression.weight_memory(self.model, w_bits=4)
         total = sum(p.numel() for p in self.model.parameters())
         self.assertEqual(memory["params"], total)
@@ -972,7 +1149,9 @@ class TestCompression(unittest.TestCase):
         """Without explicit bits, layers count as INT4 only after their weights are quantized."""
         before = compression.weight_memory(self.model)
         self.assertEqual(before["quantized_params"], 0)
-        quantize_model.quantize_weights(self.model, quantize_model.PRESETS["rangefit"], device="cpu")
+        quantize_model.quantize_weights(
+            self.model, quantize_model.PRESETS["rangefit"], device="cpu"
+        )
         after = compression.weight_memory(self.model)
         self.assertGreater(after["quantized_params"], 0)
         self.assertLess(after["bytes"], before["bytes"])
@@ -980,15 +1159,19 @@ class TestCompression(unittest.TestCase):
     def test_decode_step_bops(self):
         """INT4 x INT4 layers cost 16 bit operations per MAC instead of 256."""
         bops = compression.decode_step_bops(self.model, context_len=10, w_bits=4)
-        linear_macs = sum(m.in_features * m.out_features for name, m in quantize_model.quant_linears(self.model)
-                          if name != "mm_projector")
+        linear_macs = sum(
+            m.in_features * m.out_features
+            for name, m in quantize_model.quant_linears(self.model)
+            if name != "mm_projector"
+        )
         fixed = (2 * 2 * 10 * 80 + 80 * 96) * 256
         self.assertAlmostEqual(bops["fp16_bops"], linear_macs * 256 + fixed)
         self.assertAlmostEqual(bops["bops"], linear_macs * 16 + fixed)
         self.assertAlmostEqual(bops["ratio"], bops["fp16_bops"] / bops["bops"])
 
     def test_report_on_meta_model(self):
-        """The report script builds the model on the meta device and reports more than 2x compression."""
+        """The report script builds the model on the meta device and reports more than 2x
+        compression."""
         model = report_compression.build_meta_model(_Assets.path("llava"))
         self.assertEqual(next(model.parameters()).device.type, "meta")
         quantize_model.wrap_linears(model, quantize_model.PRESETS["rangefit"], rotated=True)
@@ -1012,15 +1195,30 @@ class TestMain(unittest.TestCase):
         self.assertIsNone(main.resolve_config(parser.parse_args(["--method", "fp16"])))
         quarot = main.resolve_config(parser.parse_args(["--method", "quarot"]))
         self.assertEqual((quarot.act_clip, quarot.act_rms), (0.9, False))
-        self.assertEqual(main.resolve_config(parser.parse_args([])), quantize_model.PRESETS["rangefit"])
+        self.assertEqual(
+            main.resolve_config(parser.parse_args([])), quantize_model.PRESETS["rangefit"]
+        )
 
     def test_resolve_config_overrides(self):
         """Explicit options override the preset."""
-        args = main.build_parser().parse_args(["--act-clip", "2.3", "--act-midrise", "0", "--no-rotate",
-                                               "--rot-seed", "5", "--a-bits", "8"])
+        args = main.build_parser().parse_args(
+            [
+                "--act-clip",
+                "2.3",
+                "--act-midrise",
+                "0",
+                "--no-rotate",
+                "--rot-seed",
+                "5",
+                "--a-bits",
+                "8",
+            ]
+        )
         config = main.resolve_config(args)
-        self.assertEqual((config.act_clip, config.act_midrise, config.rotate, config.rot_seed, config.a_bits),
-                         (2.3, False, False, 5, 8))
+        self.assertEqual(
+            (config.act_clip, config.act_midrise, config.rotate, config.rot_seed, config.a_bits),
+            (2.3, False, False, 5, 8),
+        )
         self.assertTrue(config.act_rms)
 
     def test_read_records(self):
@@ -1029,17 +1227,37 @@ class TestMain(unittest.TestCase):
             path = os.path.join(tmp, "out.jsonl")
             self.assertEqual(main.read_records(path), [])
             with open(path, "w", encoding="utf-8") as file:
-                file.write('{"question_id": "1", "text": "a"}\n\n{"question_id": "2", "text": "b"}\n')
+                file.write(
+                    '{"question_id": "1", "text": "a"}\n\n{"question_id": "2", "text": "b"}\n'
+                )
             self.assertEqual([r["question_id"] for r in main.read_records(path)], ["1", "2"])
 
     def test_end_to_end_cpu(self):
-        """Quantize the tiny checkpoint, answer the tiny ScienceQA test split and resume without rework."""
+        """Quantize the tiny checkpoint, answer the tiny ScienceQA test split and resume without
+        rework."""
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.jsonl")
             state = os.path.join(tmp, "w4.pt")
-            argv = ["main.py", "--model-path", _Assets.path("llava"), "--data-dir", _Assets.path("scienceqa"),
-                    "--out", out, "--device", "cpu", "--no-graph", "--slots", "2", "--max-new-tokens", "4",
-                    "--max-len", "256", "--save-quantized", state]
+            argv = [
+                "main.py",
+                "--model-path",
+                _Assets.path("llava"),
+                "--data-dir",
+                _Assets.path("scienceqa"),
+                "--out",
+                out,
+                "--device",
+                "cpu",
+                "--no-graph",
+                "--slots",
+                "2",
+                "--max-new-tokens",
+                "4",
+                "--max-len",
+                "256",
+                "--save-quantized",
+                state,
+            ]
             with unittest.mock.patch("sys.argv", argv):
                 main.main()
             records = main.read_records(out)
@@ -1053,7 +1271,10 @@ class TestMain(unittest.TestCase):
 
     def test_out_required(self):
         """Evaluation without --out is rejected."""
-        with unittest.mock.patch("sys.argv", ["main.py", "--method", "fp16"]), self.assertRaises(SystemExit):
+        with (
+            unittest.mock.patch("sys.argv", ["main.py", "--method", "fp16"]),
+            self.assertRaises(SystemExit),
+        ):
             main.main()
 
 

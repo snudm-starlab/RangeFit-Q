@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,11 +16,13 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 rangefit/scienceqa.py
-    - ScienceQA data: question formatting (QCM format of LLaVA), sample loading, answer parsing, scoring
+    - ScienceQA data: question formatting (QCM format of LLaVA), sample loading, answer parsing,
+      scoring
 
 Expected layout of the official ScienceQA release:
     <data_dir>/problems.json, <data_dir>/pid_splits.json, <image_dir>/<split>/<problem id>/image.png
 """
+
 import json
 import os
 import re
@@ -35,8 +37,9 @@ OPTIONS = ("A", "B", "C", "D", "E")
 def format_question(problem):
     """Formats a ScienceQA problem as the LLaVA "QCM" user message.
 
-    "<question>\\nContext: <hint or N/A>\\nOptions: (A) ... (B) ...", followed by "\\n<image>" for problems
-    with an image (the same text as LLaVA's convert_sqa_to_llava.py with prompt format QCM-LEPA).
+    "<question>\\nContext: <hint or N/A>\\nOptions: (A) ... (B) ...", followed by "\\n<image>" for
+    problems with an image (the same text as LLaVA's convert_sqa_to_llava.py with prompt format
+    QCM-LEPA).
 
     :param problem: one entry of problems.json
     :return: user message string
@@ -73,7 +76,8 @@ def load_split_ids(data_dir, split):
 
 
 def split_into_chunks(items, num_chunks, chunk_index):
-    """Returns the `chunk_index`-th of `num_chunks` contiguous chunks of `items` (the last may be shorter).
+    """Returns the `chunk_index`-th of `num_chunks` contiguous chunks of `items` (the last may be
+    shorter).
 
     :param items: list to split
     :param num_chunks: number of chunks
@@ -83,7 +87,7 @@ def split_into_chunks(items, num_chunks, chunk_index):
     if not 0 <= chunk_index < num_chunks:
         raise ValueError(f"chunk index {chunk_index} out of range for {num_chunks} chunks")
     size = (len(items) + num_chunks - 1) // num_chunks
-    return items[chunk_index * size:(chunk_index + 1) * size]
+    return items[chunk_index * size : (chunk_index + 1) * size]
 
 
 def build_samples(problems, ids, tokenizer, image_processor, image_dir, split):
@@ -106,18 +110,26 @@ def build_samples(problems, ids, tokenizer, image_processor, image_dir, split):
         image = None
         if has_image and image_processor is not None:
             with Image.open(os.path.join(image_dir, split, pid, problem["image"])) as raw:
-                image = image_processor.preprocess(raw, return_tensors="pt")["pixel_values"][0].half()
+                image = image_processor.preprocess(raw, return_tensors="pt")["pixel_values"][
+                    0
+                ].half()
         shown = question.replace(IMAGE_TOKEN, "").strip()
-        samples.append({"id": pid, "input_ids": tokenize_with_image(prompt, tokenizer), "image": image,
-                        "prompt": IMAGE_TOKEN + "\n" + shown if has_image else shown})
+        samples.append(
+            {
+                "id": pid,
+                "input_ids": tokenize_with_image(prompt, tokenizer),
+                "image": image,
+                "prompt": IMAGE_TOKEN + "\n" + shown if has_image else shown,
+            }
+        )
     return samples
 
 
 def extract_answer(text):
     """Parses the predicted option letter from a generated response.
 
-    The LLaVA ScienceQA models end their response with "ANSWER: X."; "The answer is X" and a trailing
-    single letter are accepted as fall-backs.  The last match wins.
+    The LLaVA ScienceQA models end their response with "ANSWER: X."; "The answer is X" and a
+    trailing single letter are accepted as fall-backs.  The last match wins.
 
     :param text: generated response
     :return: option letter ("A" ... "E") or None if no answer can be parsed
@@ -136,6 +148,7 @@ def extract_answer(text):
         return match.group(1).upper()
     return None
 
+
 CATEGORIES = ("NAT", "SOC", "LAN", "TXT", "IMG", "NO", "G1-6", "G7-12", "ALL")
 
 
@@ -148,7 +161,10 @@ def problem_categories(problem):
     :param problem: one entry of problems.json
     :return: list of category names
     """
-    keys = ["ALL", {"natural science": "NAT", "social science": "SOC"}.get(problem["subject"], "LAN")]
+    keys = [
+        "ALL",
+        {"natural science": "NAT", "social science": "SOC"}.get(problem["subject"], "LAN"),
+    ]
     if problem["hint"]:
         keys.append("TXT")
     if problem["image"] is not None:
@@ -163,8 +179,8 @@ def problem_categories(problem):
 def score_predictions(records, problems):
     """Computes the ScienceQA accuracy (%) overall and per category.
 
-    A response counts as correct only if its parsed option letter is a valid option equal to the answer;
-    unparsable responses count as wrong.
+    A response counts as correct only if its parsed option letter is a valid option equal to the
+    answer; unparsable responses count as wrong.
 
     :param records: iterable of dicts {question_id, text}
     :param problems: dict from `load_problems`
@@ -176,12 +192,18 @@ def score_predictions(records, problems):
         problem = problems[str(record["question_id"])]
         answer = extract_answer(record["text"])
         fails += answer is None
-        correct = (answer is not None and answer in OPTIONS[:len(problem["choices"])]
-                   and OPTIONS.index(answer) == problem["answer"])
+        correct = (
+            answer is not None
+            and answer in OPTIONS[: len(problem["choices"])]
+            and OPTIONS.index(answer) == problem["answer"]
+        )
         for key in problem_categories(problem):
             counts[key][0] += correct
             counts[key][1] += 1
-    result = {key: (100.0 * hit / total if total else float("nan")) for key, (hit, total) in counts.items()}
+    result = {
+        key: (100.0 * hit / total if total else float("nan"))
+        for key, (hit, total) in counts.items()
+    }
     result.update(n=counts["ALL"][1], correct=counts["ALL"][0], parse_fail=fails)
     return result
 

@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -22,6 +22,7 @@ A Hadamard matrix of size n = K * M is built as the Kronecker product of a Paley
 (K - 1 is a prime with K - 1 = 3 mod 4) and a Sylvester matrix of order M (a power of two).
 All transforms in this module are orthonormal (scaled by 1 / sqrt(n)).
 """
+
 import functools
 import math
 
@@ -105,7 +106,9 @@ def hadamard_factor(size):
 def _factor_matrices(size, device_str):
     """Returns the unnormalized (Paley, Sylvester) factors of the size-`size` Hadamard matrix."""
     paley_order, pow2 = hadamard_factor(size)
-    left = paley_matrix(paley_order - 1) if paley_order > 1 else torch.ones(1, 1, dtype=torch.float64)
+    left = (
+        paley_matrix(paley_order - 1) if paley_order > 1 else torch.ones(1, 1, dtype=torch.float64)
+    )
     right = sylvester_matrix(pow2)
     return left.to(device_str), right.to(device_str)
 

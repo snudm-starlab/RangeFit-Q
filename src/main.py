@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -19,8 +19,10 @@ main.py
     - Quantizes LLaVA (FP16 / QuaRot / RangeFit-Q, W4A4) and evaluates it on ScienceQA
 
 Example:
-    python main.py --method rangefit --data-dir ../data/scienceqa --out ../results/rangefit_test.jsonl
+    python main.py --method rangefit --data-dir ../data/scienceqa --out
+    ../results/rangefit_test.jsonl
 """
+
 import argparse
 import dataclasses
 import gc
@@ -44,32 +46,66 @@ def build_parser():
 
     :return: argparse.ArgumentParser
     """
-    parser = argparse.ArgumentParser(description="W4A4 quantization of LLaVA and ScienceQA evaluation")
-    parser.add_argument("--model-path", default=DEFAULT_MODEL, help="LLaVA checkpoint (HF name or path)")
-    parser.add_argument("--method", default="rangefit", choices=["fp16"] + sorted(PRESETS),
-                        help="fp16 (no quantization), quarot (max-based A4 range) or rangefit (RangeFit-Q)")
+    parser = argparse.ArgumentParser(
+        description="W4A4 quantization of LLaVA and ScienceQA evaluation"
+    )
+    parser.add_argument(
+        "--model-path", default=DEFAULT_MODEL, help="LLaVA checkpoint (HF name or path)"
+    )
+    parser.add_argument(
+        "--method",
+        default="rangefit",
+        choices=["fp16"] + sorted(PRESETS),
+        help="fp16 (no quantization), quarot (max-based A4 range) or rangefit (RangeFit-Q)",
+    )
     parser.add_argument("--w-bits", type=int, default=None, help="weight bits (default 4)")
     parser.add_argument("--a-bits", type=int, default=None, help="activation bits (default 4)")
-    parser.add_argument("--act-clip", type=float, default=None,
-                        help="clip ratio of the max-based range, or alpha of the RangeFit range")
-    parser.add_argument("--act-rms", type=int, default=None, choices=[0, 1], help="use the RangeFit range")
-    parser.add_argument("--act-midrise", type=int, default=None, choices=[0, 1], help="use the midrise grid")
-    parser.add_argument("--rot-seed", type=int, default=0, help="seed of the randomized Hadamard rotations")
+    parser.add_argument(
+        "--act-clip",
+        type=float,
+        default=None,
+        help="clip ratio of the max-based range, or alpha of the RangeFit range",
+    )
+    parser.add_argument(
+        "--act-rms", type=int, default=None, choices=[0, 1], help="use the RangeFit range"
+    )
+    parser.add_argument(
+        "--act-midrise", type=int, default=None, choices=[0, 1], help="use the midrise grid"
+    )
+    parser.add_argument(
+        "--rot-seed", type=int, default=0, help="seed of the randomized Hadamard rotations"
+    )
     parser.add_argument("--no-rotate", action="store_true", help="disable the Hadamard rotations")
-    parser.add_argument("--save-quantized", default="", help="save the INT4 weight codes to this file")
-    parser.add_argument("--load-quantized", default="", help="load INT4 weight codes instead of quantizing")
-    parser.add_argument("--quantize-only", action="store_true", help="quantize (and save) without evaluation")
-    parser.add_argument("--data-dir", default="../data/scienceqa", help="directory with problems.json")
-    parser.add_argument("--image-dir", default="", help="ScienceQA image directory (default <data-dir>/images)")
+    parser.add_argument(
+        "--save-quantized", default="", help="save the INT4 weight codes to this file"
+    )
+    parser.add_argument(
+        "--load-quantized", default="", help="load INT4 weight codes instead of quantizing"
+    )
+    parser.add_argument(
+        "--quantize-only", action="store_true", help="quantize (and save) without evaluation"
+    )
+    parser.add_argument(
+        "--data-dir", default="../data/scienceqa", help="directory with problems.json"
+    )
+    parser.add_argument(
+        "--image-dir", default="", help="ScienceQA image directory (default <data-dir>/images)"
+    )
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--num-chunks", type=int, default=1, help="split the questions into chunks")
     parser.add_argument("--chunk-idx", type=int, default=0, help="index of the chunk to evaluate")
-    parser.add_argument("--limit", type=int, default=0, help="evaluate only the first N questions of the chunk")
+    parser.add_argument(
+        "--limit", type=int, default=0, help="evaluate only the first N questions of the chunk"
+    )
     parser.add_argument("--out", default="", help="output jsonl file with the generated responses")
-    parser.add_argument("--slots", type=int, default=0, help="concurrent sequences (0 = from free GPU memory)")
+    parser.add_argument(
+        "--slots", type=int, default=0, help="concurrent sequences (0 = from free GPU memory)"
+    )
     parser.add_argument("--max-len", type=int, default=2048)
     parser.add_argument("--max-new-tokens", type=int, default=1024)
-    parser.add_argument("--no-graph", action="store_true", help="disable CUDA graphs in the decoder")
+    parser.add_argument(
+        "--no-graph", action="store_true", help="disable CUDA graphs in the decoder"
+    )
     parser.add_argument("--device", default="cuda")
     return parser
 
@@ -82,12 +118,17 @@ def resolve_config(args):
     """
     if args.method == "fp16":
         return None
-    overrides = {"w_bits": args.w_bits, "a_bits": args.a_bits, "act_clip": args.act_clip,
-                 "act_rms": None if args.act_rms is None else bool(args.act_rms),
-                 "act_midrise": None if args.act_midrise is None else bool(args.act_midrise)}
+    overrides = {
+        "w_bits": args.w_bits,
+        "a_bits": args.a_bits,
+        "act_clip": args.act_clip,
+        "act_rms": None if args.act_rms is None else bool(args.act_rms),
+        "act_midrise": None if args.act_midrise is None else bool(args.act_midrise),
+    }
     overrides = {key: value for key, value in overrides.items() if value is not None}
-    return dataclasses.replace(PRESETS[args.method], rot_seed=args.rot_seed, rotate=not args.no_rotate,
-                               **overrides)
+    return dataclasses.replace(
+        PRESETS[args.method], rot_seed=args.rot_seed, rotate=not args.no_rotate, **overrides
+    )
 
 
 def prepare_model(args, config):
@@ -100,19 +141,28 @@ def prepare_model(args, config):
     tokenizer, model, image_processor = load_llava(args.model_path, vision_device=args.device)
     if config is not None:
         start = time.time()
-        quantize_llava(model, config, args.device, load_path=args.load_quantized or None,
-                       save_path=args.save_quantized or None)
+        quantize_llava(
+            model,
+            config,
+            args.device,
+            load_path=args.load_quantized or None,
+            save_path=args.save_quantized or None,
+        )
         print(f"[quant] {config} prepared in {time.time() - start:.0f}s", flush=True)
         if args.quantize_only:
             return tokenizer, model, image_processor
-        print(f"[quant] {pack_weights(model, args.device)} linear layers in packed 4-bit mode", flush=True)
+        print(
+            f"[quant] {pack_weights(model, args.device)} linear layers in packed 4-bit mode",
+            flush=True,
+        )
     model.to(args.device)
     model.eval()
     return tokenizer, model, image_processor
 
 
 def auto_slots(model, max_len):
-    """Chooses the number of concurrent sequences from the free GPU memory (4 to 12, 6 GB kept free).
+    """Chooses the number of concurrent sequences from the free GPU memory (4 to 12, 6 GB kept
+    free).
 
     :param model: model on the GPU
     :param max_len: maximum sequence length
@@ -152,15 +202,28 @@ def generate(args, model, tokenizer, samples, method):
     print(f"[run] {len(samples)} questions to go with {slots} slots", flush=True)
     remaining = samples
     with open(args.out, "a", encoding="utf-8") as out_file:
+
         def write(sample_id, text):
-            record = {"question_id": sample_id, "prompt": prompts[sample_id], "text": text, "method": method}
+            record = {
+                "question_id": sample_id,
+                "prompt": prompts[sample_id],
+                "text": text,
+                "method": method,
+            }
             out_file.write(json.dumps(record) + "\n")
             out_file.flush()
 
         while remaining:
             try:
-                engine = LlavaEngine(model, tokenizer, num_slots=slots, max_new_tokens=args.max_new_tokens,
-                                     max_len=args.max_len, use_graph=not args.no_graph, device=args.device)
+                engine = LlavaEngine(
+                    model,
+                    tokenizer,
+                    num_slots=slots,
+                    max_new_tokens=args.max_new_tokens,
+                    max_len=args.max_len,
+                    use_graph=not args.no_graph,
+                    device=args.device,
+                )
                 engine.run(remaining, callback=write)
                 remaining = []
             except torch.OutOfMemoryError:
@@ -173,7 +236,7 @@ def generate(args, model, tokenizer, samples, method):
                     print("[run] out of memory even with 2 slots; waiting 120s", flush=True)
                     time.sleep(120)
                 slots = max(2, slots // 2)
-                print(f"[run] out of memory -> retrying {len(remaining)} questions with {slots} slots", flush=True)
+                print(f"[run] out of memory: {len(remaining)} left, {slots} slots", flush=True)
 
 
 def main():
@@ -186,25 +249,40 @@ def main():
     if args.quantize_only:
         return
     problems = scienceqa.load_problems(args.data_dir)
-    ids = scienceqa.split_into_chunks(scienceqa.load_split_ids(args.data_dir, args.split),
-                                      args.num_chunks, args.chunk_idx)
+    ids = scienceqa.split_into_chunks(
+        scienceqa.load_split_ids(args.data_dir, args.split), args.num_chunks, args.chunk_idx
+    )
     if args.limit:
-        ids = ids[:args.limit]
+        ids = ids[: args.limit]
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     done = {str(r["question_id"]) for r in read_records(args.out)}
     todo = [pid for pid in ids if pid not in done]
     print(f"[run] {len(ids)} questions in chunk, {len(ids) - len(todo)} already done", flush=True)
-    samples = scienceqa.build_samples(problems, todo, tokenizer, image_processor,
-                                      args.image_dir or os.path.join(args.data_dir, "images"), args.split)
+    samples = scienceqa.build_samples(
+        problems,
+        todo,
+        tokenizer,
+        image_processor,
+        args.image_dir or os.path.join(args.data_dir, "images"),
+        args.split,
+    )
     if samples:
         start = time.time()
         generate(args, model, tokenizer, samples, args.method)
         print(f"[run] generation done in {time.time() - start:.0f}s", flush=True)
         if torch.cuda.is_available():
-            print(f"[run] peak GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB", flush=True)
+            print(
+                f"[run] peak GPU memory {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GiB",
+                flush=True,
+            )
     wanted = set(ids)
     records = [r for r in read_records(args.out) if str(r["question_id"]) in wanted]
-    print("[score]", args.out, scienceqa.format_scores(scienceqa.score_predictions(records, problems)), flush=True)
+    print(
+        "[score]",
+        args.out,
+        scienceqa.format_scores(scienceqa.score_predictions(records, problems)),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,8 +16,10 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 rangefit/qlinear.py
-    - QuantLinear: a linear layer with an online input transform, an activation quantizer and INT4 weights
+    - QuantLinear: a linear layer with an online input transform, an activation quantizer and INT4
+      weights
 """
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -32,8 +34,8 @@ class QuantLinear(nn.Module):
     """Simulated W4A4 linear layer: y = Q_a(pre(x)) @ Q_w(W)^T + b.
 
     `pre` is an optional online transform (a Hadamard transform whose inverse is fused into W).
-    Linear layers that read the same input tensor (q/k/v, gate/up) can share one dictionary in `share`
-    so that the input is quantized only once.
+    Linear layers that read the same input tensor (q/k/v, gate/up) can share one dictionary in
+    `share` so that the input is quantized only once.
     """
 
     def __init__(self, linear, act_quantizer=None, pre=None):
@@ -47,7 +49,9 @@ class QuantLinear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
         self.weight = nn.Parameter(linear.weight.data, requires_grad=False)
-        self.bias = None if linear.bias is None else nn.Parameter(linear.bias.data, requires_grad=False)
+        self.bias = (
+            None if linear.bias is None else nn.Parameter(linear.bias.data, requires_grad=False)
+        )
         self.act_quantizer = act_quantizer if act_quantizer is not None else ActQuantizer(16)
         self.pre = pre
         self.share = None
@@ -56,7 +60,8 @@ class QuantLinear(nn.Module):
         self.register_buffer("weight_scale", None, persistent=False)
 
     def quantize_input(self, x):
-        """Applies the online transform and the activation quantizer (reusing a shared result if any).
+        """Applies the online transform and the activation quantizer (reusing a shared result if
+        any).
 
         :param x: input tensor (..., in_features)
         :return: quantized input tensor
@@ -89,30 +94,42 @@ class QuantLinear(nn.Module):
         dequant, info = quantize_weight_rtn(self.weight.data.to(device), bits=bits, mse=mse)
         self.weight.data = dequant.to(self.weight.device)
         if bits == 4:
-            self.weight_codes = {"packed": pack_int4(info["codes"]).cpu(), "scale": info["scale"].float().cpu()}
+            self.weight_codes = {
+                "packed": pack_int4(info["codes"]).cpu(),
+                "scale": info["scale"].float().cpu(),
+            }
 
     def load_weight_codes(self, codes):
         """Sets the weight from packed 4-bit codes (as produced by `quantize_weight`).
 
         :param codes: dict with "packed" (uint8, (out, in // 2)) and "scale" (float32, (out, 1))
         """
-        self.weight.data = unpack_int4(codes["packed"], codes["scale"], self.weight.dtype).to(self.weight.device)
+        self.weight.data = unpack_int4(codes["packed"], codes["scale"], self.weight.dtype).to(
+            self.weight.device
+        )
         self.weight_codes = codes
 
     def to_packed(self, device="cuda"):
         """Stores the weight as packed 4-bit codes on `device` (half a byte per weight).
 
-        The fp16 weight is freed; at every call the codes are dequantized into an fp16 buffer that is
-        shared by all layers of the same shape, which keeps the GPU memory close to the 4-bit model size.
-        The result is numerically identical to the fp16 fake-quantized weight.
+        The fp16 weight is freed; at every call the codes are dequantized into an fp16 buffer that
+        is shared by all layers of the same shape, which keeps the GPU memory close to the 4-bit
+        model size. The result is numerically identical to the fp16 fake-quantized weight.
 
         :param device: device of the packed codes
         """
         if self.weight_codes is None:
-            raise RuntimeError("quantize_weight or load_weight_codes must be called before to_packed")
-        self.register_buffer("packed_weight", self.weight_codes["packed"].to(device).contiguous(), persistent=False)
-        self.register_buffer("weight_scale", self.weight_codes["scale"].to(device).float().reshape(-1).contiguous(),
-                             persistent=False)
+            raise RuntimeError(
+                "quantize_weight or load_weight_codes must be called before to_packed"
+            )
+        self.register_buffer(
+            "packed_weight", self.weight_codes["packed"].to(device).contiguous(), persistent=False
+        )
+        self.register_buffer(
+            "weight_scale",
+            self.weight_codes["scale"].to(device).float().reshape(-1).contiguous(),
+            persistent=False,
+        )
         self.weight = None
         self.weight_codes = None
         if self.bias is not None:
@@ -122,8 +139,12 @@ class QuantLinear(nn.Module):
         """Returns the shared fp16 buffer for weights of this shape on the device of the codes."""
         key = (self.out_features, self.in_features, str(self.packed_weight.device))
         if key not in _SHARED_BUFFERS:
-            _SHARED_BUFFERS[key] = torch.empty(self.out_features, self.in_features, dtype=torch.float16,
-                                               device=self.packed_weight.device)
+            _SHARED_BUFFERS[key] = torch.empty(
+                self.out_features,
+                self.in_features,
+                dtype=torch.float16,
+                device=self.packed_weight.device,
+            )
         return _SHARED_BUFFERS[key]
 
     def get_weight(self):
@@ -131,10 +152,16 @@ class QuantLinear(nn.Module):
         if self.weight is not None:
             return self.weight
         if self.packed_weight.is_cuda:
-            from rangefit.triton_kernels import dequantize_int4_triton  # pylint: disable=import-outside-toplevel
-            return dequantize_int4_triton(self.packed_weight, self.weight_scale, self._dequant_buffer())
+            from rangefit.triton_kernels import (
+                dequantize_int4_triton,
+            )  # pylint: disable=import-outside-toplevel
+
+            return dequantize_int4_triton(
+                self.packed_weight, self.weight_scale, self._dequant_buffer()
+            )
         return unpack_int4(self.packed_weight, self.weight_scale, torch.float16)
 
     def extra_repr(self):
         """Returns the module description used by print(module)."""
-        return f"in_features={self.in_features}, out_features={self.out_features}, pre={self.pre is not None}"
+        has_pre = self.pre is not None
+        return f"in_features={self.in_features}, out_features={self.out_features}, pre={has_pre}"

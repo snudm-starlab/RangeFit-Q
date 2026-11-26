@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -18,6 +18,7 @@ For other purposes (e.g. commercial), please contact the authors.
 rangefit/triton_kernels.py
     - Fused Triton kernels: per-token activation fake quantization and 4-bit weight dequantization
 """
+
 # Triton kernels follow Triton's naming conventions (upper-case pointer and constexpr arguments).
 # pylint: disable=invalid-name,too-many-arguments,too-many-positional-arguments,too-many-locals
 import torch
@@ -27,8 +28,18 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _fake_quant_row_kernel(X, Y, N, stride_x, stride_y, qmax, clip,
-                           RMS: tl.constexpr, MIDRISE: tl.constexpr, BLOCK: tl.constexpr):
+def _fake_quant_row_kernel(
+    X,
+    Y,
+    N,
+    stride_x,
+    stride_y,
+    qmax,
+    clip,
+    RMS: tl.constexpr,
+    MIDRISE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     """One program per token row: computes the token range, quantizes and dequantizes the row."""
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
@@ -72,14 +83,25 @@ def fake_quantize_activation_triton(x, bits=4, clip=1.0, use_rms=False, midrise=
     num_warps = 4 if block <= 2048 else (8 if block <= 8192 else 16)
     if rows.shape[0] > 0:
         _fake_quant_row_kernel[(rows.shape[0],)](
-            rows, out, channels, rows.stride(0), out.stride(0), float(2 ** (bits - 1) - 1), float(clip),
-            RMS=bool(use_rms), MIDRISE=bool(midrise), BLOCK=block, num_warps=num_warps)
+            rows,
+            out,
+            channels,
+            rows.stride(0),
+            out.stride(0),
+            float(2 ** (bits - 1) - 1),
+            float(clip),
+            RMS=bool(use_rms),
+            MIDRISE=bool(midrise),
+            BLOCK=block,
+            num_warps=num_warps,
+        )
     return out.reshape(shape)
 
 
 @triton.jit
 def _dequant_int4_kernel(P, S, W, half_cols, OFFSET: tl.constexpr, BLOCK: tl.constexpr):
-    """P: uint8 (rows, half_cols), two codes per byte (low nibble = even column); S: fp32 (rows,) scales;
+    """P: uint8 (rows, half_cols), two codes per byte (low nibble = even column); S: fp32 (rows,)
+    scales;
     W: fp16 (rows, 2 * half_cols) output."""
     row = tl.program_id(0)
     blk = tl.program_id(1)
@@ -104,6 +126,7 @@ def dequantize_int4_triton(packed, scale, out):
     """
     rows, half_cols = packed.shape
     block = 1024
-    _dequant_int4_kernel[(rows, triton.cdiv(half_cols, block))](packed, scale, out, half_cols,
-                                                                 OFFSET=8.0, BLOCK=block, num_warps=4)
+    _dequant_int4_kernel[(rows, triton.cdiv(half_cols, block))](
+        packed, scale, out, half_cols, OFFSET=8.0, BLOCK=block, num_warps=4
+    )
     return out

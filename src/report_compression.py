@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,13 +16,16 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 report_compression.py
-    - Prints the weight memory and the bit operations of the FP16 and the W4A4 (RangeFit-Q) LLaVA model
+    - Prints the weight memory and the bit operations of the FP16 and the W4A4 (RangeFit-Q) LLaVA
+      model
 
-Only the configuration files are read; the model is instantiated on the meta device (no weights loaded).
+Only the configuration files are read; the model is instantiated on the meta device (no weights
+loaded).
 
 Example:
     python report_compression.py --model-path liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3
 """
+
 import argparse
 
 import torch
@@ -36,7 +39,8 @@ DEFAULT_MODEL = "liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3"
 
 
 def build_meta_model(model_path):
-    """Instantiates LLaVA (with its CLIP vision tower) on the meta device from the configuration files.
+    """Instantiates LLaVA (with its CLIP vision tower) on the meta device from the configuration
+    files.
 
     :param model_path: Hugging Face name or local path of the LLaVA checkpoint
     :return: LlavaLlamaForCausalLM on the meta device
@@ -66,7 +70,8 @@ def compression_report(model, w_bits=4, context_len=512):
         "fp16_gb": memory["fp16_bytes"] / giga,
         "w4a4_gb": memory["bytes"] / giga,
         "memory_ratio": memory["fp16_bytes"] / memory["bytes"],
-        "quantized_layers_ratio": memory["quantized_layer_fp16_bytes"] / memory["quantized_layer_bytes"],
+        "quantized_layers_ratio": memory["quantized_layer_fp16_bytes"]
+        / memory["quantized_layer_bytes"],
         "fp16_gbops": bops["fp16_bops"] / giga,
         "w4a4_gbops": bops["bops"] / giga,
         "bops_ratio": bops["ratio"],
@@ -78,20 +83,29 @@ def main():
     parser = argparse.ArgumentParser(description="Compression report of the W4A4 LLaVA model")
     parser.add_argument("--model-path", default=DEFAULT_MODEL)
     parser.add_argument("--method", default="rangefit", choices=sorted(PRESETS))
-    parser.add_argument("--context-len", type=int, default=512, help="KV length of the decoding step")
+    parser.add_argument(
+        "--context-len", type=int, default=512, help="KV length of the decoding step"
+    )
     args = parser.parse_args()
     model = build_meta_model(args.model_path)
     config = PRESETS[args.method]
     wrap_linears(model, config, config.rotate)
     report = compression_report(model, config.w_bits, args.context_len)
-    print(f"parameters                : {report['params_b']:.3f} B "
-          f"({report['quantized_params_b']:.3f} B in INT4 linear layers)")
+    print(
+        f"parameters                : {report['params_b']:.3f} B "
+        f"({report['quantized_params_b']:.3f} B in INT4 linear layers)"
+    )
     print(f"weight memory  FP16       : {report['fp16_gb']:.2f} GB")
-    print(f"weight memory  W4A4       : {report['w4a4_gb']:.2f} GB  "
-          f"-> {report['memory_ratio']:.2f}x smaller (whole model incl. CLIP, embeddings, lm_head)")
+    print(
+        f"weight memory  W4A4       : {report['w4a4_gb']:.2f} GB  "
+        f"-> {report['memory_ratio']:.2f}x smaller (whole model incl. CLIP, embeddings, lm_head)"
+    )
     print(f"quantized linear layers   : {report['quantized_layers_ratio']:.2f}x smaller")
-    print(f"BOPs per decoded token    : FP16 {report['fp16_gbops']:.0f} G, W4A4 {report['w4a4_gbops']:.0f} G "
-          f"-> {report['bops_ratio']:.2f}x fewer (context {args.context_len})")
+    print(
+        f"BOPs per decoded token    : FP16 {report['fp16_gbops']:.0f} G, "
+        f"W4A4 {report['w4a4_gbops']:.0f} G "
+        f"-> {report['bops_ratio']:.2f}x fewer (context {args.context_len})"
+    )
 
 
 if __name__ == "__main__":

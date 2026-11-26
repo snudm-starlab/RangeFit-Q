@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -16,16 +16,19 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 rangefit/rotation.py
-    - Computational-invariance rotations of LLaVA-LLaMA (QuaRot-style), fused into the weights offline
+    - Computational-invariance rotations of LLaVA-LLaMA (QuaRot-style), fused into the weights
+      offline
 
-The residual stream is rotated by an orthogonal matrix R1 (a randomized Hadamard matrix).  R1 is fused
-into the token embeddings, the multimodal projector output, the input side of every q/k/v/gate/up
-projection, the output side of every o/down projection and the lm_head.  RMSNorm gains are absorbed into
-the following linear layers first, so that RMSNorm(x R1) = RMSNorm(x) R1 holds.  A per-head rotation R2 is
-fused into v_proj (output side) and o_proj (input side).  Online Hadamard transforms (applied at run time in
-front of o_proj, down_proj and the projector) are matched by fusing the same transform into the input side
-of those weights, so the full-precision model computes exactly the same function.
+The residual stream is rotated by an orthogonal matrix R1 (a randomized Hadamard matrix).  R1 is
+fused into the token embeddings, the multimodal projector output, the input side of every
+q/k/v/gate/up projection, the output side of every o/down projection and the lm_head.  RMSNorm gains
+are absorbed into the following linear layers first, so that RMSNorm(x R1) = RMSNorm(x) R1 holds.  A
+per-head rotation R2 is fused into v_proj (output side) and o_proj (input side).  Online Hadamard
+transforms (applied at run time in front of o_proj, down_proj and the projector) are matched by
+fusing the same transform into the input side of those weights, so the full-precision model computes
+exactly the same function.
 """
+
 import torch
 
 from rangefit.hadamard import hadamard_transform
@@ -64,7 +67,8 @@ def _scale_input_columns(linear, gain):
 def fuse_rmsnorm(model):
     """Absorbs every RMSNorm gain into the linear layers that read the normalized activations.
 
-    After this call all RMSNorm weights are one, which makes RMSNorm commute with the residual rotation.
+    After this call all RMSNorm weights are one, which makes RMSNorm commute with the residual
+    rotation.
 
     :param model: LLaVA-LLaMA model (modified in place)
     """
@@ -103,10 +107,11 @@ def _transform_weight(linear, device, right=None, left=None, bias_right=None):
 
 
 def _rotate_rows(weight, rotation, device, block):
-    """In-place weight <- weight @ rotation, processed `block` rows at a time to bound GPU memory."""
+    """In-place weight <- weight @ rotation, processed `block` rows at a time to bound GPU
+    memory."""
     for start in range(0, weight.shape[0], block):
-        rows = weight[start:start + block].to(device).double() @ rotation
-        weight[start:start + block] = rows.to(weight.dtype).to(weight.device)
+        rows = weight[start : start + block].to(device).double() @ rotation
+        weight[start : start + block] = rows.to(weight.dtype).to(weight.device)
 
 
 def _full_hadamard(weight):
@@ -115,7 +120,8 @@ def _full_hadamard(weight):
 
 
 def _rotate_attention(attn, rot1, rot2, num_heads, device):
-    """Fuses R1 (residual), R2 (per head) and the online per-head Hadamard into one attention block."""
+    """Fuses R1 (residual), R2 (per head) and the online per-head Hadamard into one attention
+    block."""
     hidden = rot1.shape[0]
     head_dim = hidden // num_heads
     for linear in (attn.q_proj, attn.k_proj):
@@ -146,16 +152,18 @@ def _rotate_mlp(mlp, rot1, device):
 
 @torch.no_grad()
 def rotate_model(model, rot1, rot2=None, rotate_projector_input=True, device="cuda"):
-    """Fuses the residual rotation R1, the per-head rotation R2 and the online Hadamards into the weights.
+    """Fuses the residual rotation R1, the per-head rotation R2 and the online Hadamards into the
+    weights.
 
-    `fuse_rmsnorm` must be called first.  Weights are processed one layer at a time in float64 on `device`
-    and written back in fp16 to their original device.
+    `fuse_rmsnorm` must be called first.  Weights are processed one layer at a time in float64 on
+    `device` and written back in fp16 to their original device.
 
     :param model: LLaVA-LLaMA model (modified in place)
     :param rot1: (hidden, hidden) float64 orthogonal matrix
     :param rot2: (head_dim, head_dim) float64 orthogonal matrix or None
     :param rotate_projector_input: fuse the online Hadamard of the projector input (set it when the
-        projector is quantized, because the quantized projector applies the matching online Hadamard)
+        projector is quantized, because the quantized projector applies the matching online
+        Hadamard)
     :param device: device used for the computation
     """
     decoder = model.get_model()

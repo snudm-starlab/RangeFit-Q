@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -18,26 +18,36 @@ For other purposes (e.g. commercial), please contact the authors.
 rangefit/llava_model.py
     - Minimal LLaVA (LLaMA + linear projector + CLIP ViT) model definition and checkpoint loading
 
-Only the parts needed for inference are defined: the module names match the LLaVA checkpoints
-(e.g. liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3), so the weights load with `from_pretrained`.
-The CLIP vision tower is not stored in LLaVA checkpoints and is loaded separately from its own repository.
+Only the parts needed for inference are defined: the module names match the LLaVA checkpoints (e.g.
+liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3), so the weights load with `from_pretrained`. The
+CLIP vision tower is not stored in LLaVA checkpoints and is loaded separately from its own
+repository.
 """
+
 import time
 
 import torch
 from torch import nn
-from transformers import (AutoTokenizer, CLIPImageProcessor, CLIPVisionModel, LlamaConfig, LlamaModel,
-                          LlamaPreTrainedModel)
+from transformers import (
+    AutoTokenizer,
+    CLIPImageProcessor,
+    CLIPVisionModel,
+    LlamaConfig,
+    LlamaModel,
+    LlamaPreTrainedModel,
+)
 
 
 class LlavaConfig(LlamaConfig):
-    """LLaMA configuration extended with the LLaVA multimodal fields (mm_hidden_size, mm_vision_tower, ...)."""
+    """LLaMA configuration extended with the LLaVA multimodal fields (mm_hidden_size,
+    mm_vision_tower, ...)."""
 
     model_type = "llava"
 
 
 class CLIPVisionEncoder(nn.Module):
-    """CLIP ViT image encoder returning the patch features of one hidden layer (LLaVA convention)."""
+    """CLIP ViT image encoder returning the patch features of one hidden layer (LLaVA
+    convention)."""
 
     def __init__(self, name_or_path, select_layer=-2, select_feature="patch"):
         """Loads the CLIP vision model and its image processor.
@@ -63,7 +73,9 @@ class CLIPVisionEncoder(nn.Module):
         :return: tensor (batch, num_patches, vision_hidden) in the dtype of `images`
         """
         param = next(self.vision_tower.parameters())
-        outputs = self.vision_tower(images.to(device=param.device, dtype=param.dtype), output_hidden_states=True)
+        outputs = self.vision_tower(
+            images.to(device=param.device, dtype=param.dtype), output_hidden_states=True
+        )
         features = outputs.hidden_states[self.select_layer]
         if self.select_feature == "patch":
             features = features[:, 1:]
@@ -71,7 +83,8 @@ class CLIPVisionEncoder(nn.Module):
 
 
 class LlavaLlamaModel(LlamaModel):
-    """LLaMA decoder with the multimodal projector of LLaVA (the vision tower is attached after loading)."""
+    """LLaMA decoder with the multimodal projector of LLaVA (the vision tower is attached after
+    loading)."""
 
     config_class = LlavaConfig
 
@@ -124,8 +137,8 @@ class LlavaLlamaForCausalLM(LlamaPreTrainedModel):
 def load_llava(model_path, vision_device="cuda", verbose=True):
     """Loads a LLaVA checkpoint in fp16.
 
-    The LLM stays on the CPU so that the offline transforms (rotation, weight quantization) can be applied
-    before it is moved to the GPU; the CLIP vision tower is placed on `vision_device`.
+    The LLM stays on the CPU so that the offline transforms (rotation, weight quantization) can be
+    applied before it is moved to the GPU; the CLIP vision tower is placed on `vision_device`.
 
     :param model_path: Hugging Face name or local path of the LLaVA checkpoint
     :param vision_device: device of the vision tower
@@ -134,10 +147,15 @@ def load_llava(model_path, vision_device="cuda", verbose=True):
     """
     start = time.time()
     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
-    model = LlavaLlamaForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, torch_dtype=torch.float16)
+    model = LlavaLlamaForCausalLM.from_pretrained(
+        model_path, low_cpu_mem_usage=True, torch_dtype=torch.float16
+    )
     config = model.config
-    encoder = CLIPVisionEncoder(config.mm_vision_tower, getattr(config, "mm_vision_select_layer", -2),
-                                getattr(config, "mm_vision_select_feature", "patch"))
+    encoder = CLIPVisionEncoder(
+        config.mm_vision_tower,
+        getattr(config, "mm_vision_select_layer", -2),
+        getattr(config, "mm_vision_select_feature", "patch"),
+    )
     model.get_model().vision_tower = encoder.to(device=vision_device, dtype=torch.float16)
     model.eval()
     if verbose:

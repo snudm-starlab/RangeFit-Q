@@ -1,5 +1,5 @@
 """
-RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of VLMs
 
 Authors:
 - Hyunwoo Yang, Seoul National University
@@ -18,12 +18,15 @@ For other purposes (e.g. commercial), please contact the authors.
 rangefit/prompting.py
     - LLaVA-v1 conversation prompt and tokenization with the image placeholder token
 """
+
 import torch
 
 IMAGE_TOKEN = "<image>"
 IMAGE_TOKEN_INDEX = -200
-SYSTEM_PROMPT = ("A chat between a curious human and an artificial intelligence assistant. "
-                 "The assistant gives helpful, detailed, and polite answers to the human's questions.")
+SYSTEM_PROMPT = (
+    "A chat between a curious human and an artificial intelligence assistant. "
+    "The assistant gives helpful, detailed, and polite answers to the human's questions."
+)
 
 
 def build_chat_prompt(question, has_image):
@@ -43,7 +46,8 @@ def tokenize_with_image(prompt, tokenizer, image_token_index=IMAGE_TOKEN_INDEX):
     """Tokenizes a prompt and replaces every "<image>" placeholder by `image_token_index`.
 
     Each text chunk is tokenized separately; the BOS token is kept only once at the start and every
-    placeholder becomes a single `image_token_index` entry (as in the original LLaVA implementation).
+    placeholder becomes a single `image_token_index` entry (as in the original LLaVA
+    implementation).
 
     :param prompt: prompt string
     :param tokenizer: LLaMA tokenizer
