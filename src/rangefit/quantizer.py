@@ -117,3 +117,53 @@ def unpack_int4(packed, scale, dtype=torch.float16):
     rows = packed.shape[0]
     unsigned = torch.stack([packed & 0xF, packed >> 4], dim=2).reshape(rows, -1).float()
     return ((unsigned - 8) * scale.to(packed.device).float().reshape(rows, 1)).to(dtype)
+
+
+def token_range(x, clip, use_rms):
+    """Computes the per-token quantization range a_t of a float32 activation tensor.
+
+    max-based (QuaRot):  a_t = clip * max_k |x_tk|
+    RangeFit:            a_t = min(clip * RMS(x_t), max_k |x_tk|)
+
+    After the Hadamard rotation the entries of a token are close to a zero-mean Gaussian, so RMS(x_t) is an
+    efficient estimate of its standard deviation, while the maximum of n Gaussian samples grows like
+    sqrt(2 ln n) standard deviations and wastes most of the 4-bit grid on values that almost never occur.
+
+    :param x: float32 tensor (..., channels)
+    :param clip: clipping ratio (max-based) or the multiplier alpha of the RMS (RangeFit)
+    :param use_rms: use the RangeFit range instead of the max-based range
+    :return: tensor (..., 1) with the range of every token
+    """
+    amax = x.abs().amax(dim=-1, keepdim=True)
+    if not use_rms:
+        return amax * clip
+    rms = x.pow(2).mean(dim=-1, keepdim=True).sqrt()
+    return torch.minimum(rms * clip, amax)
+
+
+def fake_quantize_activation(x, bits=4, clip=1.0, use_rms=False, midrise=False):
+    """Per-token symmetric fake quantization (reference PyTorch implementation).
+
+    The default grid has the integer levels {-2^(b-1), ..., 2^(b-1) - 1} * s with s = a_t / (2^(b-1) - 1).
+    The midrise grid uses the 2^b half-integer levels {-2^(b-1) + 1/2, ..., 2^(b-1) - 1/2} * s with
+    s = a_t / (2^(b-1) - 1/2): all 16 levels are used symmetrically and the outermost level equals a_t.
+
+    :param x: activation tensor (..., channels)
+    :param bits: number of bits
+    :param clip: clipping ratio (max-based) or RMS multiplier alpha (RangeFit)
+    :param use_rms: RangeFit range min(alpha * RMS, max) instead of clip * max
+    :param midrise: use the midrise grid
+    :return: dequantized tensor with the shape and dtype of x
+    """
+    xf = x.float()
+    qmax = 2 ** (bits - 1) - 1
+    amax = token_range(xf, clip, use_rms)
+    if midrise:
+        scale = (amax / (qmax + 0.5)).clamp(min=1e-8)
+        codes = torch.clamp(torch.floor(xf / scale), -qmax - 1, qmax)
+        out = (codes + 0.5) * scale
+    else:
+        scale = (amax / qmax).clamp(min=1e-8)
+        codes = torch.clamp(torch.round(xf / scale), -qmax - 1, qmax)
+        out = codes * scale
+    return out.to(x.dtype)
