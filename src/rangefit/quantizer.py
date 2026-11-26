@@ -167,3 +167,56 @@ def fake_quantize_activation(x, bits=4, clip=1.0, use_rms=False, midrise=False):
         codes = torch.clamp(torch.round(xf / scale), -qmax - 1, qmax)
         out = codes * scale
     return out.to(x.dtype)
+
+
+def _triton_available():
+    """Returns True if the Triton kernels can be imported."""
+    try:
+        import rangefit.triton_kernels  # pylint: disable=import-outside-toplevel,unused-import
+    except ImportError:
+        return False
+    return True
+
+
+class ActQuantizer(torch.nn.Module):
+    """Per-token dynamic activation quantizer.
+
+    The range of every token is computed at run time from the token itself, so the quantized activations
+    can be fed to an integer GEMM with one scale per token (and one scale per output channel of the weight).
+    CUDA inputs use a fused Triton kernel; other inputs use the reference PyTorch implementation.
+    """
+
+    use_triton = True
+
+    def __init__(self, bits=4, clip=1.0, use_rms=False, midrise=False):
+        """Creates the quantizer.
+
+        :param bits: number of bits (16 or more disables quantization)
+        :param clip: clipping ratio (max-based) or RMS multiplier alpha (RangeFit)
+        :param use_rms: RangeFit range min(alpha * RMS, max) instead of clip * max
+        :param midrise: use the 16-level midrise grid
+        """
+        super().__init__()
+        self.bits = bits
+        self.clip = clip
+        self.use_rms = use_rms
+        self.midrise = midrise
+        self.enabled = bits < 16
+
+    def forward(self, x):
+        """Fake-quantizes x token by token.
+
+        :param x: activation tensor (..., channels)
+        :return: dequantized tensor with the shape and dtype of x
+        """
+        if not self.enabled:
+            return x
+        if x.is_cuda and ActQuantizer.use_triton and _triton_available():
+            from rangefit.triton_kernels import \
+                fake_quantize_activation_triton  # pylint: disable=import-outside-toplevel
+            return fake_quantize_activation_triton(x, self.bits, self.clip, self.use_rms, self.midrise)
+        return fake_quantize_activation(x, self.bits, self.clip, self.use_rms, self.midrise)
+
+    def extra_repr(self):
+        """Returns the module description used by print(module)."""
+        return f"bits={self.bits}, clip={self.clip}, rms={self.use_rms}, midrise={self.midrise}"
