@@ -22,7 +22,11 @@ Quantized: every linear layer of the LLM decoder (q/k/v/o/gate/up/down) and the 
 (weights INT4 per output channel, activations INT4 per token).  Kept in fp16: the CLIP vision tower,
 the token embeddings, the lm_head, the RMSNorms and the KV cache.
 """
-from dataclasses import dataclass
+import gc
+import os
+from dataclasses import asdict, dataclass
+
+import torch
 
 from torch import nn
 
@@ -171,3 +175,52 @@ def quantize_weights(model, config, device="cuda"):
         return
     for _, module in quant_linears(model):
         module.quantize_weight(config.w_bits, device, config.weight_mse)
+
+
+def save_quantized(model, config, path):
+    """Saves the packed INT4 weight codes of all QuantLinear modules (and the config) to `path`.
+
+    The other weights (embeddings, lm_head, norms, vision tower) are not saved: they are recomputed
+    from the original checkpoint by the (deterministic) rotation when the file is loaded.
+
+    :param model: quantized model (before `pack_weights`)
+    :param config: QuantConfig used for the quantization
+    :param path: output file
+    """
+    state = {"config": asdict(config), "linears": {}}
+    for name, module in quant_linears(model):
+        if module.weight_codes is None:
+            raise RuntimeError(f"{name} has no INT4 weight codes")
+        state["linears"][name] = module.weight_codes
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    torch.save(state, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def load_quantized(model, path):
+    """Loads INT4 weight codes saved by `save_quantized` into a wrapped (and rotated) model.
+
+    :param model: model after `apply_rotation` and `wrap_linears` with the same config
+    :param path: file written by `save_quantized`
+    :return: the QuantConfig stored in the file
+    """
+    state = torch.load(path, map_location="cpu")
+    for name, module in quant_linears(model):
+        module.load_weight_codes(state["linears"][name])
+    return QuantConfig(**state["config"])
+
+
+def pack_weights(model, device="cuda"):
+    """Switches every QuantLinear to packed 4-bit weight storage on `device`.
+
+    :param model: quantized model
+    :param device: device of the packed codes
+    :return: number of packed layers
+    """
+    count = 0
+    for _, module in quant_linears(model):
+        if module.weight_codes is not None:
+            module.to_packed(device)
+            count += 1
+    gc.collect()
+    return count
