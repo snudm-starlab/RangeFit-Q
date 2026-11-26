@@ -1,0 +1,80 @@
+"""
+RangeFit-Q: Distribution-Fitted Activation Ranges for Accurate W4A4 Quantization of Vision-Language Models
+
+Authors:
+- Hyunwoo Yang, Seoul National University
+- U Kang (ukang@snu.ac.kr), Seoul National University
+
+Version : 1.0.0
+
+Date : Nov. 26th, 2026
+
+Main Contact: Hyunwoo Yang
+
+This software is free of charge under research purposes.
+
+For other purposes (e.g. commercial), please contact the authors.
+
+main.py
+    - Quantizes LLaVA (FP16 / QuaRot / RangeFit-Q, W4A4) and evaluates it on ScienceQA
+
+Example:
+    python main.py --method rangefit --data-dir ../data/scienceqa --out ../results/rangefit_test.jsonl
+"""
+import argparse
+import dataclasses
+
+from rangefit.quantize_model import PRESETS
+
+DEFAULT_MODEL = "liuhaotian/llava-lcs558k-scienceqa-vicuna-13b-v1.3"
+
+
+def build_parser():
+    """Builds the command-line parser.
+
+    :return: argparse.ArgumentParser
+    """
+    parser = argparse.ArgumentParser(description="W4A4 quantization of LLaVA and ScienceQA evaluation")
+    parser.add_argument("--model-path", default=DEFAULT_MODEL, help="LLaVA checkpoint (HF name or path)")
+    parser.add_argument("--method", default="rangefit", choices=["fp16"] + sorted(PRESETS),
+                        help="fp16 (no quantization), quarot (max-based A4 range) or rangefit (RangeFit-Q)")
+    parser.add_argument("--w-bits", type=int, default=None, help="weight bits (default 4)")
+    parser.add_argument("--a-bits", type=int, default=None, help="activation bits (default 4)")
+    parser.add_argument("--act-clip", type=float, default=None,
+                        help="clip ratio of the max-based range, or alpha of the RangeFit range")
+    parser.add_argument("--act-rms", type=int, default=None, choices=[0, 1], help="use the RangeFit range")
+    parser.add_argument("--act-midrise", type=int, default=None, choices=[0, 1], help="use the midrise grid")
+    parser.add_argument("--rot-seed", type=int, default=0, help="seed of the randomized Hadamard rotations")
+    parser.add_argument("--no-rotate", action="store_true", help="disable the Hadamard rotations")
+    parser.add_argument("--save-quantized", default="", help="save the INT4 weight codes to this file")
+    parser.add_argument("--load-quantized", default="", help="load INT4 weight codes instead of quantizing")
+    parser.add_argument("--quantize-only", action="store_true", help="quantize (and save) without evaluation")
+    parser.add_argument("--data-dir", default="../data/scienceqa", help="directory with problems.json")
+    parser.add_argument("--image-dir", default="", help="ScienceQA image directory (default <data-dir>/images)")
+    parser.add_argument("--split", default="test", choices=["train", "val", "test"])
+    parser.add_argument("--num-chunks", type=int, default=1, help="split the questions into chunks")
+    parser.add_argument("--chunk-idx", type=int, default=0, help="index of the chunk to evaluate")
+    parser.add_argument("--limit", type=int, default=0, help="evaluate only the first N questions of the chunk")
+    parser.add_argument("--out", default="", help="output jsonl file with the generated responses")
+    parser.add_argument("--slots", type=int, default=0, help="concurrent sequences (0 = from free GPU memory)")
+    parser.add_argument("--max-len", type=int, default=2048)
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument("--no-graph", action="store_true", help="disable CUDA graphs in the decoder")
+    parser.add_argument("--device", default="cuda")
+    return parser
+
+
+def resolve_config(args):
+    """Builds the QuantConfig of a method preset, overridden by the explicit command-line options.
+
+    :param args: parsed arguments
+    :return: QuantConfig, or None for the fp16 baseline
+    """
+    if args.method == "fp16":
+        return None
+    overrides = {"w_bits": args.w_bits, "a_bits": args.a_bits, "act_clip": args.act_clip,
+                 "act_rms": None if args.act_rms is None else bool(args.act_rms),
+                 "act_midrise": None if args.act_midrise is None else bool(args.act_midrise)}
+    overrides = {key: value for key, value in overrides.items() if value is not None}
+    return dataclasses.replace(PRESETS[args.method], rot_seed=args.rot_seed, rotate=not args.no_rotate,
+                               **overrides)
