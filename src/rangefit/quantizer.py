@@ -89,3 +89,31 @@ def quantize_weight_rtn(weight, bits=4, mse=True):
     codes = torch.clamp(torch.round(weight / scale), qmin, qmax)
     dequant = (codes * scale).to(dtype)
     return dequant, {"codes": codes, "scale": scale, "bits": bits}
+
+
+def pack_int4(codes):
+    """Packs signed 4-bit integer codes two per byte (low nibble = even column).
+
+    :param codes: tensor of shape (rows, cols) with integer values in [-8, 7] and an even number of columns
+    :return: uint8 tensor of shape (rows, cols // 2)
+    """
+    rows, cols = codes.shape
+    if cols % 2:
+        raise ValueError("pack_int4 needs an even number of columns")
+    unsigned = (codes + 8).to(torch.uint8)
+    if int(unsigned.max()) > 15:
+        raise ValueError("codes must lie in [-8, 7]")
+    return (unsigned[:, 0::2] | (unsigned[:, 1::2] << 4)).contiguous().view(rows, cols // 2)
+
+
+def unpack_int4(packed, scale, dtype=torch.float16):
+    """Dequantizes packed 4-bit codes: W = (code) * scale, computed in float32.
+
+    :param packed: uint8 tensor of shape (rows, cols // 2) produced by `pack_int4`
+    :param scale: per-row scale of shape (rows, 1)
+    :param dtype: dtype of the returned tensor
+    :return: dequantized tensor of shape (rows, cols)
+    """
+    rows = packed.shape[0]
+    unsigned = torch.stack([packed & 0xF, packed >> 4], dim=2).reshape(rows, -1).float()
+    return ((unsigned - 8) * scale.to(packed.device).float().reshape(rows, 1)).to(dtype)
