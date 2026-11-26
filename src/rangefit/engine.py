@@ -44,3 +44,82 @@ def rotate_half(x):
     """
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+class LlavaEngine:
+    """Greedy decoder with a static KV cache of `num_slots` sequences."""
+
+    def __init__(self, model, tokenizer, num_slots=16, max_new_tokens=1024, max_len=2048,
+                 use_graph=True, device="cuda"):
+        """Allocates the KV cache and the static decode buffers.
+
+        :param model: LLaVA-LLaMA model (already on `device`)
+        :param tokenizer: tokenizer used to decode the generated ids
+        :param num_slots: number of sequences decoded concurrently
+        :param max_new_tokens: maximum number of generated tokens per sequence
+        :param max_len: maximum total length (prompt + generation) of a sequence
+        :param use_graph: capture the decode step in CUDA graphs
+        :param device: CUDA device
+        """
+        self.model = model
+        self.tokenizer = tokenizer
+        self.decoder = model.get_model()
+        config = model.config
+        self.num_heads = config.num_attention_heads
+        self.head_dim = config.hidden_size // self.num_heads
+        self.hidden = config.hidden_size
+        self.num_slots = num_slots
+        self.max_new_tokens = max_new_tokens
+        self.max_len = max_len
+        self.use_graph = use_graph
+        self.device = torch.device(device)
+        self.bucket = 256
+        self.prefill_batch = 4
+        rotary = self.decoder.layers[0].self_attn.rotary_emb
+        rotary(torch.zeros(1, dtype=torch.float16, device=self.device), seq_len=max_len)
+        self.cos = rotary.cos_cached[0, 0, :max_len].to(self.device, torch.float16)
+        self.sin = rotary.sin_cached[0, 0, :max_len].to(self.device, torch.float16)
+        shape = (num_slots, self.num_heads, max_len, self.head_dim)
+        num_layers = len(self.decoder.layers)
+        self.k_cache = [torch.zeros(shape, dtype=torch.float16, device=self.device) for _ in range(num_layers)]
+        self.v_cache = [torch.zeros(shape, dtype=torch.float16, device=self.device) for _ in range(num_layers)]
+        self.static = {"token": torch.zeros(num_slots, dtype=torch.long, device=self.device),
+                       "pos": torch.zeros(num_slots, dtype=torch.long, device=self.device),
+                       "out": torch.zeros(num_slots, dtype=torch.long, device=self.device)}
+        self.slot_index = torch.arange(num_slots, device=self.device)
+        self.graphs = {}
+        self.masks = {}
+
+    def _rope(self, x, pos):
+        """Applies rotary position embeddings to x (batch, heads, time, head_dim) at positions pos."""
+        cos = self.cos[pos].unsqueeze(1)
+        sin = self.sin[pos].unsqueeze(1)
+        return x * cos + rotate_half(x) * sin
+
+    def _layer(self, layer_index, layer, hidden, pos, slots=None, mask=None, kv_len=None):
+        """Runs one decoder layer.
+
+        Prefill (slots given): hidden (n, T, C) right-padded prompts, writes the KV cache rows `slots`.
+        Decode (slots None): hidden (num_slots, 1, C), writes the cache at `pos` and attends to [0, kv_len).
+        """
+        attn = layer.self_attn
+        x = layer.input_layernorm(hidden)
+        batch, steps, _ = x.shape
+        query = attn.q_proj(x).view(batch, steps, self.num_heads, self.head_dim).transpose(1, 2)
+        key = attn.k_proj(x).view(batch, steps, self.num_heads, self.head_dim).transpose(1, 2)
+        value = attn.v_proj(x).view(batch, steps, self.num_heads, self.head_dim).transpose(1, 2)
+        query = self._rope(query, pos)
+        key = self._rope(key, pos)
+        if slots is not None:
+            self.k_cache[layer_index][slots, :, :steps] = key
+            self.v_cache[layer_index][slots, :, :steps] = value
+            out = F.scaled_dot_product_attention(query, key, value, is_causal=True)
+        else:
+            position = pos[:, 0]
+            self.k_cache[layer_index][self.slot_index, :, position] = key[:, :, 0]
+            self.v_cache[layer_index][self.slot_index, :, position] = value[:, :, 0]
+            out = F.scaled_dot_product_attention(query, self.k_cache[layer_index][:, :, :kv_len],
+                                                 self.v_cache[layer_index][:, :, :kv_len], attn_mask=mask)
+        out = out.transpose(1, 2).reshape(batch, steps, self.hidden)
+        hidden = hidden + attn.o_proj(out)
+        return hidden + layer.mlp(layer.post_attention_layernorm(hidden))
