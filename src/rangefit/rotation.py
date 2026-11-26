@@ -52,3 +52,31 @@ def random_hadamard_matrix(size, seed=0, device="cpu"):
     """
     signs = random_signs(size, seed).to(device)
     return hadamard_transform(torch.eye(size, dtype=torch.float64, device=device) * signs, size)
+
+
+def _scale_input_columns(linear, gain):
+    """Multiplies the input columns of `linear` by `gain` (computed in float64)."""
+    weight = linear.weight.data
+    linear.weight.data = (weight.double() * gain[None]).to(weight.dtype)
+
+
+@torch.no_grad()
+def fuse_rmsnorm(model):
+    """Absorbs every RMSNorm gain into the linear layers that read the normalized activations.
+
+    After this call all RMSNorm weights are one, which makes RMSNorm commute with the residual rotation.
+
+    :param model: LLaVA-LLaMA model (modified in place)
+    """
+    decoder = model.get_model()
+    for layer in decoder.layers:
+        gain = layer.input_layernorm.weight.data.double()
+        for linear in (layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj):
+            _scale_input_columns(linear, gain)
+        layer.input_layernorm.weight.data.fill_(1.0)
+        gain = layer.post_attention_layernorm.weight.data.double()
+        for linear in (layer.mlp.gate_proj, layer.mlp.up_proj):
+            _scale_input_columns(linear, gain)
+        layer.post_attention_layernorm.weight.data.fill_(1.0)
+    _scale_input_columns(model.lm_head, decoder.norm.weight.data.double())
+    decoder.norm.weight.data.fill_(1.0)
