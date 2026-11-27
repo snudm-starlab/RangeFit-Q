@@ -232,3 +232,7 @@ data/
 .idea/
 .vscode/
 .DS_Store
+
+# Local caches
+.cache/
+hf_cache/
