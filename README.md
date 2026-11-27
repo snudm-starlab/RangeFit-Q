@@ -173,3 +173,7 @@ vlm_compression/
 ├── requirements.txt              # required packages
 └── requirements-dev.txt          # development tools (pylint, black)
 ```
+
+## License
+
+This project is released under the Apache License 2.0 (see `LICENSE`).
