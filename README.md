@@ -37,7 +37,8 @@ ScienceQA test split (4,241 questions), greedy decoding.
 | FP16 | 16/16 | - | 91.09 |
 | Q-VLM (NeurIPS 2024, reported) | 4/4 | no (per-channel activation scales) | 80.78 |
 | QuaRot (Hadamard rotation, RTN weights) | 4/4 | yes | 78.19 |
-| **RangeFit-Q (ours)** | 4/4 | yes | **81.99** |
+| **RangeFit-Q (ours)** | 4/4 | yes | **81.89** |
+| RangeFit-Q `--all-weights` | 4/4 | yes | 80.08 |
 
 The linear layers of the LLM and the multimodal projector are quantized (W4A4); the CLIP vision tower,
 the embeddings, the lm_head and the KV cache stay in FP16.  With `--all-weights` the weights of the CLIP
