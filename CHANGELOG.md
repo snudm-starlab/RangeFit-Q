@@ -6,3 +6,4 @@
 - ScienceQA evaluation with a continuous-batching greedy decoder
 - Optional INT4 storage of CLIP, embeddings and lm_head (--all-weights)
 - Compression report (weight memory, bit operations) and target verification scripts
+- Unit tests for all modules (CPU; Triton kernels on GPU)
