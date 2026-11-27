@@ -177,3 +177,8 @@ vlm_compression/
 ## License
 
 This project is released under the Apache License 2.0 (see `LICENSE`).
+
+## Contact
+
+- Hyunwoo Yang, Seoul National University
+- U Kang (ukang@snu.ac.kr), Seoul National University
