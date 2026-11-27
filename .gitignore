@@ -236,3 +236,6 @@ data/
 # Local caches
 .cache/
 hf_cache/
+
+# Packed INT4 weights written by --save-quantized
+*.w4
