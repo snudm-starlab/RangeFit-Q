@@ -19,7 +19,7 @@ unit_test.py
     - Unit tests of RangeFit-Q (Hadamard transforms, rotations, quantizers, QuantLinear, LLaVA
       model, prompting, ScienceQA utilities, decoding engine, command-line interface)
 
-Run from the src directory:
+Run from the src directory (GPU tests are skipped without CUDA):
     python -m unittest unit_test.py
 """
 
