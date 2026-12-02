@@ -17,7 +17,7 @@ For other purposes (e.g. commercial), please contact the authors.
 
 unit_test.py
     - Unit tests of RangeFit-Q (Hadamard transforms, rotations, quantizers, QuantLinear, LLaVA
-      model, prompting, ScienceQA utilities, decoding engine, command-line interface)
+      model, prompting, ScienceQA utilities, decoding engine, scale refit, command-line interface)
 
 Run from the src directory (GPU tests are skipped without CUDA):
     python -m unittest unit_test.py
@@ -49,6 +49,7 @@ from rangefit import (
     quantize_model,
     quantizer,
     rotation,
+    scale_refit,
     scienceqa,
 )
 
@@ -1236,7 +1237,10 @@ class TestCompression(unittest.TestCase):
         ratios = []
         for extra in ([], ["--all-weights"]):
             argv = ["report_compression.py", "--model-path", _Assets.path("llava"), *extra]
-            with unittest.mock.patch("sys.argv", argv), unittest.mock.patch("builtins.print") as out:
+            with (
+                unittest.mock.patch("sys.argv", argv),
+                unittest.mock.patch("builtins.print") as out,
+            ):
                 report_compression.main()
             lines = [call.args[0] for call in out.call_args_list]
             self.assertTrue(lines[2].startswith("weight memory  W4A4"))
@@ -1523,6 +1527,130 @@ class TestAllWeights(unittest.TestCase):
         args = main.build_parser().parse_args(["--all-weights"])
         self.assertTrue(main.resolve_config(args).all_weights)
         self.assertFalse(main.resolve_config(main.build_parser().parse_args([])).all_weights)
+
+
+class TestScaleRefit(unittest.TestCase):
+    """Tests of rangefit.scale_refit (output-fitted INT4 weight scales)."""
+
+    def setUp(self):
+        """Loads the tiny checkpoint, its tokenizer and the tiny ScienceQA data."""
+        torch.manual_seed(0)
+        self.tokenizer, self.model, self.processor = llava_model.load_llava(
+            _Assets.path("llava"), vision_device="cpu", verbose=False
+        )
+        self.data_dir = _Assets.path("scienceqa")
+        self.problems = scienceqa.load_problems(self.data_dir)
+        self.config = dataclasses.replace(quantize_model.PRESETS["rangefit"], all_weights=True)
+
+    def calibration(self, count=3):
+        """Builds `count` calibration samples from the tiny test split."""
+        return scale_refit.build_calibration(
+            self.problems,
+            ["1", "2", "3"],
+            self.tokenizer,
+            self.processor,
+            os.path.join(self.data_dir, "images"),
+            "test",
+            count,
+        )
+
+    def test_answer_text(self):
+        """The reference response ends with "The answer is X." and has no double spaces."""
+        problem = {"lecture": "A  lecture.", "solution": "So it is.", "answer": 2}
+        self.assertEqual(scale_refit.answer_text(problem), "A lecture. So it is. The answer is C.")
+
+    def test_build_calibration(self):
+        """Half of the samples have an image; the answer follows the prompt."""
+        samples = self.calibration(3)
+        self.assertEqual(len(samples), 3)
+        self.assertEqual(sum(s["image"] is not None for s in samples), 1)
+        for sample in samples:
+            self.assertGreater(len(sample["input_ids"]), sample["n_prompt"])
+            self.assertEqual(int(sample["input_ids"][-1]), self.tokenizer.eos_token_id)
+
+    def test_scaled_linear_gradient(self):
+        """The custom backward gives the same input and scale gradients as plain autograd."""
+        linear = torch.nn.Linear(16, 6).half()
+        module = qlinear.QuantLinear(linear)
+        module.quantize_weight(4, "cpu")
+        codes = module.weight_codes
+        module.to_packed("cpu")
+        module.log_scale = torch.nn.Parameter(torch.randn(6) * 0.1)
+        x = torch.randn(5, 16, requires_grad=True)
+        module(x.half()).float().pow(2).sum().backward()
+        log_scale = module.log_scale.detach().clone().requires_grad_(True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        scale = codes["scale"].reshape(-1) * torch.exp(log_scale)
+        weight = quantizer.unpack_int4(codes["packed"], torch.ones(6, 1), torch.float32)
+        out = torch.nn.functional.linear(
+            x_ref.half().float(), weight * scale[:, None], linear.bias.float()
+        )
+        out.pow(2).sum().backward()
+        self.assertLess(relative_error(module.log_scale.grad, log_scale.grad), 2e-2)
+
+    def test_zero_correction_is_identity(self):
+        """With all corrections at zero the training path reproduces the inference output."""
+        module = qlinear.QuantLinear(
+            torch.nn.Linear(16, 6).half(), quantizer.ActQuantizer(4, 2.6, True, True)
+        )
+        module.quantize_weight(4, "cpu")
+        module.to_packed("cpu")
+        x = torch.randn(3, 16).half()
+        expected = module(x)
+        module.log_scale = torch.nn.Parameter(torch.zeros(6))
+        self.assertTrue(torch.equal(module(x), expected))
+
+    def test_straight_through_activation(self):
+        """The 4-bit activation quantizer passes the gradient through unchanged."""
+        x = torch.randn(4, 32, requires_grad=True)
+        out = quantizer.ActQuantizer(4, 2.6, True, True)(x)
+        out.sum().backward()
+        self.assertTrue(torch.equal(x.grad, torch.ones_like(x)))
+        self.assertFalse(torch.equal(out.detach(), x.detach()))
+
+    def test_topk_kl(self):
+        """The top-K KL is zero for identical distributions and positive otherwise."""
+        logits = torch.randn(7, 50)
+        values, index = torch.log_softmax(logits, -1).topk(8, -1)
+        self.assertLess(scale_refit.topk_kl(logits, values, index).abs().max().item(), 1e-5)
+        other = logits + torch.randn(7, 50)
+        self.assertTrue(bool((scale_refit.topk_kl(other, values, index) > 0).all()))
+
+    def test_answer_logits_match_reference(self):
+        """The training forward matches the Hugging Face forward on a text-only sample."""
+        sample = [s for s in self.calibration(3) if s["image"] is None][0]
+        logits = scale_refit.answer_logits(self.model, sample, "cpu")
+        reference = reference_logits(self.model, sample["input_ids"][None])[0]
+        start = sample["n_prompt"] - 1
+        self.assertLess(relative_error(logits, reference[start:-1]), 1e-2)
+        self.assertEqual(logits.shape[0], len(sample["input_ids"]) - sample["n_prompt"])
+
+    def test_refit_reduces_kl_and_saves(self):
+        """The refit lowers the KL to the teacher and the saved model reproduces it exactly."""
+        samples = self.calibration(3)
+        targets = scale_refit.teacher_targets(self.model, samples, "cpu", top_k=8)
+        quantize_model.quantize_llava(self.model, self.config, device="cpu")
+        quantize_model.pack_weights(self.model, "cpu")
+        before = scale_refit.mean_kl(self.model, samples, targets, "cpu")
+        history = scale_refit.refit_scales(
+            self.model, samples, targets, epochs=8, lr=2e-2, device="cpu", log=lambda _: None
+        )
+        after = scale_refit.mean_kl(self.model, samples, targets, "cpu")
+        self.assertEqual(len(history), 8)
+        self.assertLess(after, before)
+        for _, module in quantize_model.quant_linears(self.model):
+            self.assertIsNone(module.log_scale)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "refit.pt")
+            quantize_model.save_quantized(
+                self.model, self.config, path, norms=scale_refit.refitted_norms(self.model)
+            )
+            _, other, _ = llava_model.load_llava(
+                _Assets.path("llava"), vision_device="cpu", verbose=False
+            )
+            quantize_model.quantize_llava(other, self.config, device="cpu", load_path=path)
+        quantize_model.pack_weights(other, "cpu")
+        self.assertAlmostEqual(scale_refit.mean_kl(other, samples, targets, "cpu"), after, places=4)
 
 
 if __name__ == "__main__":
