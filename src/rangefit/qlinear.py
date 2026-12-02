@@ -35,6 +35,35 @@ except ImportError:  # Triton is optional: CPU-only installations use the PyTorc
 _SHARED_BUFFERS = {}
 
 
+class ScaledInt4Linear(torch.autograd.Function):
+    """y = x @ (C * s)^T + b for packed INT4 codes C and trainable per-row scales s.
+
+    The dequantized weight is not kept for the backward pass: it is recomputed from the codes, so a
+    whole decoder layer can be trained with the memory of its INT4 weights.  Because
+    y_j = s_j * (x . C_j), the gradient of the scale is dL/ds_j = sum_t dL/dy_tj * y_tj / s_j
+    (bias excluded).
+    """
+
+    @staticmethod
+    def forward(ctx, x, scale, layer):  # pylint: disable=arguments-differ
+        """Computes the layer output with the scales `scale` (float32, (out,))."""
+        weight = layer.dequantize(scale)
+        ctx.save_for_backward(x, scale)
+        ctx.layer = layer
+        return F.linear(x, weight, layer.bias)
+
+    @staticmethod
+    def backward(ctx, grad_out):  # pylint: disable=arguments-differ
+        """Returns the gradients of the input and of the scales."""
+        x, scale = ctx.saved_tensors
+        weight = ctx.layer.dequantize(scale)
+        grad_x = grad_out @ weight if ctx.needs_input_grad[0] else None
+        rows = tuple(range(grad_out.dim() - 1))
+        out_no_bias = F.linear(x, weight).float()
+        grad_scale = (grad_out.float() * out_no_bias).sum(rows) / scale
+        return grad_x, grad_scale, None
+
+
 class QuantLinear(nn.Module):
     """Simulated W4A4 linear layer: y = Q_a(pre(x)) @ Q_w(W)^T + b.
 
@@ -63,6 +92,8 @@ class QuantLinear(nn.Module):
         self.weight_codes = None
         self.register_buffer("packed_weight", None, persistent=False)
         self.register_buffer("weight_scale", None, persistent=False)
+        # log of the multiplicative scale correction, trained by rangefit.scale_refit (None = off)
+        self.log_scale = None
 
     def quantize_input(self, x):
         """Applies the online transform and the activation quantizer (reusing a shared result if
@@ -86,6 +117,9 @@ class QuantLinear(nn.Module):
         :param x: input tensor (..., in_features)
         :return: output tensor (..., out_features)
         """
+        if self.log_scale is not None:
+            scale = self.weight_scale * torch.exp(self.log_scale)
+            return ScaledInt4Linear.apply(self.quantize_input(x), scale, self)
         return F.linear(self.quantize_input(x), self.get_weight(), self.bias)
 
     @torch.no_grad()
@@ -152,15 +186,23 @@ class QuantLinear(nn.Module):
             )
         return _SHARED_BUFFERS[key]
 
+    def dequantize(self, scale):
+        """Dequantizes the packed codes with the per-row scales `scale`.
+
+        :param scale: float32 tensor with one scale per output channel
+        :return: fp16 weight matrix (out_features, in_features)
+        """
+        if self.packed_weight.is_cuda and triton_kernels is not None:
+            return triton_kernels.dequantize_int4_triton(
+                self.packed_weight, scale.contiguous(), self._dequant_buffer()
+            )
+        return unpack_int4(self.packed_weight, scale, torch.float16)
+
     def get_weight(self):
         """Returns the (dequantized) weight matrix used by the GEMM."""
         if self.weight is not None:
             return self.weight
-        if self.packed_weight.is_cuda and triton_kernels is not None:
-            return triton_kernels.dequantize_int4_triton(
-                self.packed_weight, self.weight_scale, self._dequant_buffer()
-            )
-        return unpack_int4(self.packed_weight, self.weight_scale, torch.float16)
+        return self.dequantize(self.weight_scale)
 
     def extra_repr(self):
         """Returns the module description used by print(module)."""
