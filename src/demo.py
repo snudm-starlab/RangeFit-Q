@@ -5,7 +5,7 @@ Authors:
 - Hyunwoo Yang, Seoul National University
 - U Kang (ukang@snu.ac.kr), Seoul National University
 
-Version : 1.0.0
+Version : 1.1.0
 
 Date : Nov. 26th, 2026
 

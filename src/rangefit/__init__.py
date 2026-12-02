@@ -5,7 +5,7 @@ Authors:
 - Hyunwoo Yang, Seoul National University
 - U Kang (ukang@snu.ac.kr), Seoul National University
 
-Version : 1.0.0
+Version : 1.1.0
 
 Date : Nov. 26th, 2026
 
@@ -16,7 +16,7 @@ This software is free of charge under research purposes.
 For other purposes (e.g. commercial), please contact the authors.
 
 rangefit/__init__.py
-    - Package of RangeFit-Q (rotation, quantizers, LLaVA model, ScienceQA evaluation)
+    - Package of RangeFit-Q (rotation, quantizers, scale refit, LLaVA model, ScienceQA evaluation)
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
