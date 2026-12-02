@@ -103,6 +103,9 @@ def main():
             f"[refit] held-out kl before {mean_kl(model, held_out, targets, args.device):.5f}",
             flush=True,
         )
+    if args.epochs <= 0:
+        print("[refit] --epochs 0: KL of the layer-wise quantized model only", flush=True)
+        return
     start = time.time()
     refit_scales(
         model,
