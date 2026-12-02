@@ -219,10 +219,15 @@ class ActQuantizer(torch.nn.Module):
         if not self.enabled:
             return x
         if x.is_cuda and ActQuantizer.use_triton and triton_kernels is not None:
-            return triton_kernels.fake_quantize_activation_triton(
+            out = triton_kernels.fake_quantize_activation_triton(
                 x, self.bits, self.clip, self.use_rms, self.midrise
             )
-        return fake_quantize_activation(x, self.bits, self.clip, self.use_rms, self.midrise)
+        else:
+            out = fake_quantize_activation(x, self.bits, self.clip, self.use_rms, self.midrise)
+        if x.requires_grad:
+            # straight-through estimator: the rounding is treated as the identity in the backward
+            out = x + (out - x).detach()
+        return out
 
     def extra_repr(self):
         """Returns the module description used by print(module)."""
