@@ -250,21 +250,31 @@ def quantize_weights(model, config, device="cuda"):
         module.quantize_weight(config.w_bits, device, config.weight_mse)
 
 
-def save_quantized(model, config, path):
-    """Saves the packed INT4 weight codes of all QuantLinear modules (and the config) to `path`.
+def save_quantized(model, config, path, norms=None):
+    """Saves the packed INT4 weight codes of all quantized modules (and the config) to `path`.
 
-    The other weights (embeddings, lm_head, norms, vision tower) are not saved: they are recomputed
-    from the original checkpoint by the (deterministic) rotation when the file is loaded.
+    The other weights (norms, vision embeddings, biases) are not saved: they are recomputed from the
+    original checkpoint by the (deterministic) rotation when the file is loaded.  Modules that are
+    already packed (e.g. after a scale refit) are saved from their packed buffers.
 
-    :param model: quantized model (before `pack_weights`)
+    :param model: quantized model
     :param config: QuantConfig used for the quantization
     :param path: output file
+    :param norms: optional dict of refitted RMSNorm gains (see `scale_refit.refitted_norms`)
     """
     state = {"config": asdict(config), "linears": {}}
     for name, module in quant_modules(model):
-        if module.weight_codes is None:
+        if module.weight_codes is not None:
+            state["linears"][name] = module.weight_codes
+        elif module.packed_weight is not None:
+            state["linears"][name] = {
+                "packed": module.packed_weight.detach().cpu(),
+                "scale": module.weight_scale.detach().float().cpu().reshape(-1, 1),
+            }
+        else:
             raise RuntimeError(f"{name} has no INT4 weight codes")
-        state["linears"][name] = module.weight_codes
+    if norms is not None:
+        state["norms"] = norms
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     torch.save(state, path + ".tmp")
     os.replace(path + ".tmp", path)
@@ -273,6 +283,8 @@ def save_quantized(model, config, path):
 def load_quantized(model, path):
     """Loads INT4 weight codes saved by `save_quantized` into a wrapped (and rotated) model.
 
+    Refitted RMSNorm gains stored in the file replace the gains of the rotated model.
+
     :param model: model after `apply_rotation` and `wrap_linears` with the same config
     :param path: file written by `save_quantized`
     :return: the QuantConfig stored in the file
@@ -280,6 +292,10 @@ def load_quantized(model, path):
     state = torch.load(path, map_location="cpu")
     for name, module in quant_modules(model):
         module.load_weight_codes(state["linears"][name])
+    decoder = model.get_model()
+    for name, gain in state.get("norms", {}).items():
+        norm = decoder.norm if name == "norm" else get_submodule(decoder, name)
+        norm.weight.data = gain.to(norm.weight.device, norm.weight.dtype)
     return QuantConfig(**state["config"])
 
 
