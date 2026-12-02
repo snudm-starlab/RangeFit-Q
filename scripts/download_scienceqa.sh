@@ -1,9 +1,9 @@
 #!/bin/bash
-# Downloads the ScienceQA benchmark (questions, splits and test images) into data/scienceqa.
-# Usage: bash scripts/download_scienceqa.sh [split ...]   (default: test)
+# Downloads the ScienceQA benchmark (questions, splits, train and test images) into data/scienceqa.
+# Usage: bash scripts/download_scienceqa.sh [split ...]   (default: train test; train = scale refit)
 set -e
 cd "$(dirname "$0")/.."
-SPLITS=${@:-test}
+SPLITS=${@:-train test}
 mkdir -p data/scienceqa/images
 cd data/scienceqa
 BASE=https://raw.githubusercontent.com/lupantech/ScienceQA/main/data/scienceqa
