@@ -72,6 +72,14 @@ class CLIPVisionEncoder(nn.Module):
         :param images: tensor (batch, 3, height, width)
         :return: tensor (batch, num_patches, vision_hidden) in the dtype of `images`
         """
+        return self.features(images)
+
+    def features(self, images):
+        """Encodes a batch of preprocessed images with autograd enabled (used by the scale refit).
+
+        :param images: tensor (batch, 3, height, width)
+        :return: tensor (batch, num_patches, vision_hidden) in the dtype of `images`
+        """
         param = next(self.vision_tower.parameters())
         outputs = self.vision_tower(
             images.to(device=param.device, dtype=param.dtype), output_hidden_states=True
