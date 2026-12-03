@@ -19,18 +19,20 @@ The weight ranges, in turn, are chosen layer by layer, so the errors of the 4-bi
 add up through the model, all the more when the CLIP vision tower, the embeddings and the lm_head are
 stored in 4 bits as well.
 
-RangeFit-Q fits every quantization range to a distribution:
+RangeFit-Q fits every quantization range to a distribution, with two ideas (figure (b) and (c)):
 
-* **Range from the RMS.** The range of token t is a_t = min(2.6 * RMS(x_t), max |x_t|).  The RMS is an
-  efficient estimate of the standard deviation of the rotated token, and 2.6 sigma is close to the
-  error-optimal 4-bit range of a Gaussian (clipping error vs. rounding error).
-* **16-level midrise grid.** The levels are (k + 1/2) * a_t / 7.5 for k = -8, ..., 7, so all 16 codes are
-  used symmetrically (no level is wasted at zero) and the grid spacing drops from 0.50 sigma to 0.35 sigma.
-* **Output-fitted weight ranges.** The INT4 weight codes are kept fixed and only the per-channel weight
-  scales and the RMSNorm gains are refitted, so that the next-token distribution of the 4-bit model
-  matches the FP16 model (top-32 KL divergence on 256 ScienceQA training answers, about 10 minutes on one
-  GPU).  The corrections are folded into the stored scales: the model size and the inference cost do not
-  change.
+* **Idea 1: activation range fitted to the rotated token.**
+  * *Range from the RMS.* The range of token t is a_t = min(2.6 * RMS(x_t), max |x_t|).  The RMS is an
+    efficient estimate of the standard deviation of the rotated token, and 2.6 sigma is close to the
+    error-optimal 4-bit range of a Gaussian (clipping error vs. rounding error).
+  * *16-level midrise grid.* The levels are (k + 1/2) * a_t / 7.5 for k = -8, ..., 7, so all 16 codes are
+    used symmetrically (no level is wasted at zero) and the grid spacing drops from 0.50 sigma to
+    0.35 sigma.
+* **Idea 2: weight range fitted to the FP16 output.** The INT4 weight codes are kept fixed and only the
+  per-channel weight scales and the RMSNorm gains are refitted, so that the next-token distribution of the
+  4-bit model matches the FP16 model (top-32 KL divergence on 256 ScienceQA training answers, about 10
+  minutes on one GPU).  The corrections are folded into the stored scales: the model size and the
+  inference cost do not change.
 
 The activation range is computed per token at run time from the token itself and the weights keep one
 scale per output channel, so every linear layer still runs as a standard INT4 GEMM with one scale per
@@ -56,8 +58,8 @@ same INT4 scope.
 | Ablation (all weights in INT4) | KL to FP16 (held out) | ScienceQA accuracy (%) |
 |---|---|---|
 | QuaRot (range 0.9 x max) | 0.0940 | 78.05 |
-| + RMS range and 16-level midrise grid | 0.0879 | 80.08 |
-| + output-fitted weight ranges (RangeFit-Q) | 0.0174 | 84.27 |
+| + Idea 1: RMS range and 16-level midrise grid | 0.0879 | 80.08 |
+| + Idea 2: output-fitted weight ranges (RangeFit-Q) | 0.0174 | 84.27 |
 
 | Compression (RangeFit-Q vs. FP16) | FP16 | RangeFit-Q |
 |---|---|---|
