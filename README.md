@@ -30,7 +30,7 @@ RangeFit-Q fits every quantization range to a distribution, with two ideas (figu
     0.35 sigma.
 * **Idea 2: weight range fitted to the FP16 output.** The INT4 weight codes are kept fixed and only the
   per-channel weight scales and the RMSNorm gains are refitted, so that the next-token distribution of the
-  4-bit model matches the FP16 model (top-32 KL divergence on 256 ScienceQA training answers, about 10
+  4-bit model matches the FP16 model (top-32 KL divergence on 256 ScienceQA training answers, one epoch, about 5
   minutes on one GPU).  The corrections are folded into the stored scales: the model size and the
   inference cost do not change.
 
@@ -48,7 +48,7 @@ ScienceQA test split (4,241 questions), greedy decoding.
 | FP16 | 16/16 | - | - | 91.09 |
 | Q-VLM (NeurIPS 2024, reported) | 4/4 | LLM + projector | no (per-channel activation scales) | 80.78 |
 | QuaRot (Hadamard rotation, RTN weights) | 4/4 | all weights | yes | 78.05 |
-| **RangeFit-Q (ours)** | 4/4 | all weights | yes | **84.27** |
+| **RangeFit-Q (ours)** | 4/4 | all weights | yes | **83.54** |
 
 Every weight of RangeFit-Q is stored in INT4: the linear layers of the LLM and the multimodal projector are
 quantized to W4A4, and the linear layers of the CLIP vision tower, the token embeddings and the lm_head
@@ -59,7 +59,7 @@ same INT4 scope.
 |---|---|---|
 | QuaRot (range 0.9 x max) | 0.0940 | 78.05 |
 | + Idea 1: RMS range and 16-level midrise grid | 0.0879 | 80.08 |
-| + Idea 2: output-fitted weight ranges (RangeFit-Q) | 0.0174 | 84.27 |
+| + Idea 2: output-fitted weight ranges (RangeFit-Q) | 0.0280 | 83.54 |
 
 | Compression (RangeFit-Q vs. FP16) | FP16 | RangeFit-Q |
 |---|---|---|
