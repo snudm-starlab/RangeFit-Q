@@ -61,7 +61,7 @@ def build_parser():
     parser.add_argument("--image-dir", default="", help="default <data-dir>/images")
     parser.add_argument("--samples", type=int, default=256, help="calibration answers")
     parser.add_argument("--val-samples", type=int, default=32, help="held-out answers (KL report)")
-    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--seed", type=int, default=0, help="seed of the calibration sampling")
     parser.add_argument("--out", required=True, help="output file of the INT4 model")

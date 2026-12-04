@@ -295,7 +295,7 @@ def mean_kl(model, samples, targets, device="cuda"):
     return total / max(1, len(samples))
 
 
-def refit_scales(model, samples, targets, epochs=2, lr=2e-4, device="cuda", log=print):
+def refit_scales(model, samples, targets, epochs=1, lr=2e-4, device="cuda", log=print):
     """Trains the scale and gain corrections (Adam, cosine learning rate, one sample per step).
 
     :param model: packed W4A4 model on `device`
