@@ -62,6 +62,22 @@ Evaluate the saved model on the ScienceQA test split and check the score:
 The evaluation writes ``results/rangefit_q_test.c0.jsonl``. The check
 requires answers for all 4,241 test questions and at least 81.5% accuracy.
 
+Demo and unit tests
+-------------------
+
+To inspect answers for two ScienceQA test questions, load the saved
+checkpoint and pass their IDs to the demo:
+
+.. code-block:: bash
+
+   python src/demo.py --method rangefit --all-weights \
+       --load-quantized checkpoints/rangefit_q.pt \
+       --data-dir data/scienceqa --ids 5 14
+
+The demo prints each question and its generated response. Run the unit
+tests with ``bash scripts/run_unittest.sh``. The GPU kernel tests require
+both CUDA and Triton.
+
 Code Description
 ================
 
