@@ -37,6 +37,11 @@ Ranges and packed weights
 
 .. py:module:: rangefit.quantizer
 
+For each rotated token ``x``, RangeFit uses
+``a = min(2.6 * RMS(x), max(abs(x)))``. Its 16-level midrise grid uses
+``(k + 0.5) * a / 7.5`` for integer ``k`` from -8 through 7. The
+outer levels are ``-a`` and ``a``.
+
 .. py:function:: token_range(x, clip, use_rms)
 
    Compute the quantization range of each token from its maximum absolute
@@ -79,6 +84,15 @@ Scale refit
 
 .. py:module:: rangefit.scale_refit
 
+The default refit uses 256 answers from the ScienceQA training split
+and reports KL divergence on 32 additional answers from that split.
+At each answer position, the loss uses the FP16 teacher's top 32
+next-token probabilities and combines the remaining probability mass
+into one outcome. The INT4 codes stay fixed while the per-channel
+scales and RMSNorm gains are fitted.
+
 .. autofunction:: rangefit.scale_refit.teacher_targets
+
+.. autofunction:: rangefit.scale_refit.topk_kl
 
 .. autofunction:: rangefit.scale_refit.refit_scales
